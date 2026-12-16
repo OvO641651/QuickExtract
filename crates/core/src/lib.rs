@@ -787,14 +787,10 @@ pub fn extract(req: &Request) -> Result<Report> {
     }
     let equal_paths = input_canonical == output_absolute;
     let output_inside_input = output_absolute.starts_with(&input_canonical);
-    checked_directory(&output_absolute)
-        .with_context(|| format!("prepare output directory {}", output_absolute.display()))?;
+    // Select the result path without writing: an empty input must not create
+    // directories or markers, especially when input and output are identical.
     let result_root = if equal_paths {
-        let root = choose_equal_result_root(&output_absolute);
-        checked_directory(&root)
-            .with_context(|| format!("prepare result directory {}", root.display()))?;
-        create_result_marker(&root)?;
-        root
+        choose_equal_result_root(&output_absolute)
     } else {
         output_absolute.clone()
     };
@@ -836,6 +832,15 @@ pub fn extract(req: &Request) -> Result<Report> {
         }
         vec![input_canonical.clone()]
     };
+    if !sources.is_empty() {
+        checked_directory(&output_absolute)
+            .with_context(|| format!("prepare output directory {}", output_absolute.display()))?;
+        if equal_paths {
+            checked_directory(&result_root)
+                .with_context(|| format!("prepare result directory {}", result_root.display()))?;
+            create_result_marker(&result_root)?;
+        }
+    }
     let mut report = Report {
         engine: "rust-zip".into(),
         result_root: result_root.to_string_lossy().into_owned(),
@@ -923,8 +928,9 @@ pub fn extract(req: &Request) -> Result<Report> {
     // extraction failed, regardless of which archive triggered the failure.
     if report.failures == 0 {
         for source in sources_to_delete {
-            fs::remove_file(&source)
-                .with_context(|| format!("delete successfully extracted source {}", source.display()))?;
+            fs::remove_file(&source).with_context(|| {
+                format!("delete successfully extracted source {}", source.display())
+            })?;
         }
     }
     Ok(report)
@@ -949,6 +955,50 @@ mod tests {
             nested_min_bytes: 0,
             compact_dirs: false,
         }
+    }
+
+    #[test]
+    fn empty_same_path_does_not_create_result_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let report = extract(&request(temp.path(), temp.path())).unwrap();
+        assert_eq!(report.outcome, "no_archives");
+        assert_eq!(report.source_count, 0);
+        assert!(!temp.path().join("解压结果").exists());
+        assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn no_archives_does_not_create_separate_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("plain.txt"), b"not an archive").unwrap();
+        let report = extract(&request(&input, &output)).unwrap();
+        assert_eq!(report.outcome, "no_archives");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn old_result_marker_excludes_archive_without_creating_new_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let old_result = temp.path().join("解压结果");
+        fs::create_dir(&old_result).unwrap();
+        fs::write(old_result.join(RESULT_MARKER), b"preserve").unwrap();
+        let file = File::create(old_result.join("old.zip")).unwrap();
+        let mut archive = zip::ZipWriter::new(file);
+        archive
+            .start_file("image.png", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"GIF89a-image").unwrap();
+        archive.finish().unwrap();
+        let report = extract(&request(temp.path(), temp.path())).unwrap();
+        assert_eq!(report.outcome, "no_archives");
+        assert!(!old_result.join("old.zip/image.png").exists());
+        assert_eq!(
+            fs::read(old_result.join(RESULT_MARKER)).unwrap(),
+            b"preserve"
+        );
     }
 
     #[test]
