@@ -8,6 +8,8 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::Duration,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -41,6 +43,16 @@ extern "system" {
 #[link(name = "Kernel32")]
 extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        creation: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
     fn ReplaceFileW(
         replaced: *const u16,
         replacement: *const u16,
@@ -97,6 +109,8 @@ fn crypt(bytes: &[u8], decrypt: bool) -> Result<Vec<u8>, String> {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Vault {
+    #[serde(default)]
+    schema_version: u8,
     entries: Vec<Entry>,
     auto_fill: bool,
     ask_save: bool,
@@ -145,7 +159,44 @@ fn load(path: &Path) -> Result<Vault, String> {
         .map_err(|_| "密码库数据已损坏，保留原文件，不会覆盖".to_string())
 }
 fn save(path: &Path, vault: &Vault) -> Result<(), String> {
-    let plaintext = serde_json::to_vec(vault).map_err(|_| "密码库序列化失败".to_string())?;
+    // Version-zero encrypted vaults get one immutable encrypted copy before their first mutation.
+    if vault.schema_version == 0 && path.exists() {
+        let backup = path.with_extension("dat.legacy.bak");
+        if !backup.exists() {
+            let original = fs::read(path).map_err(|_| "无法备份旧密码库".to_string())?;
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&backup)
+                .map_err(|_| "无法备份旧密码库，原文件未修改".to_string())?;
+            if file
+                .write_all(&original)
+                .and_then(|_| file.sync_all())
+                .is_err()
+            {
+                drop(file);
+                let _ = fs::remove_file(&backup);
+                return Err("无法备份旧密码库，原文件未修改".into());
+            }
+        }
+    }
+    let upgraded = Vault {
+        schema_version: 1,
+        entries: vault
+            .entries
+            .iter()
+            .map(|entry| Entry {
+                id: entry.id.clone(),
+                label: entry.label.clone(),
+                password: entry.password.clone(),
+                last_used: entry.last_used,
+            })
+            .collect(),
+        auto_fill: vault.auto_fill,
+        ask_save: vault.ask_save,
+        last_id: vault.last_id.clone(),
+    };
+    let plaintext = serde_json::to_vec(&upgraded).map_err(|_| "密码库序列化失败".to_string())?;
     let encrypted = crypt(&plaintext, false)?;
     let parent = path.parent().ok_or("密码库路径无效")?;
     fs::create_dir_all(parent).map_err(|_| "无法创建密码库目录".to_string())?;
@@ -185,8 +236,47 @@ fn save(path: &Path, vault: &Vault) -> Result<(), String> {
     write_result
 }
 
-/// The caller holds the app-wide vault mutex across this entire read/modify/write operation.
+struct ProcessLock(*mut c_void);
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+fn process_lock(path: &Path) -> Result<ProcessLock, String> {
+    let parent = path.parent().ok_or("密码库路径无效")?;
+    fs::create_dir_all(parent).map_err(|_| "无法创建密码库目录")?;
+    let mut lock_name = path.file_name().ok_or("密码库路径无效")?.to_os_string();
+    lock_name.push(".lock");
+    let lock = path.with_file_name(lock_name);
+    let began = std::time::Instant::now();
+    loop {
+        // OPEN_ALWAYS and exclusive sharing: a process exit releases the handle automatically.
+        let handle = unsafe {
+            CreateFileW(
+                wide(&lock).as_ptr(),
+                0xC0000000,
+                0,
+                std::ptr::null_mut(),
+                4,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize != -1 {
+            return Ok(ProcessLock(handle));
+        }
+        if began.elapsed() > Duration::from_secs(10) {
+            return Err("密码库被其他进程占用，请稍后重试".into());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Caller also holds an app-wide mutex; process lock protects the whole read/modify/write.
 pub fn command(path: &Path, name: &str, payload: Value) -> Result<Value, String> {
+    let _lock = process_lock(path)?;
     let mut vault = load(path)?;
     match name {
         "vault_list" => Ok(json!({
@@ -202,49 +292,60 @@ pub fn command(path: &Path, name: &str, payload: Value) -> Result<Value, String>
                 .map(|entry| json!(entry.password))
                 .ok_or_else(|| "密码不存在".into())
         }
-        "vault_save" => {
-            let label = payload["label"]
-                .as_str()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or("请输入密码标签")?;
+        "vault_save" | "vault_update" => {
             let password = payload["password"]
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .ok_or("请输入密码")?;
             let requested_id = payload["id"].as_str().filter(|v| !v.is_empty());
-            let index = if let Some(id) = requested_id {
+            let position = if name == "vault_update" {
                 Some(
                     vault
                         .entries
                         .iter()
-                        .position(|entry| entry.id == id)
+                        .position(|entry| Some(entry.id.as_str()) == requested_id)
                         .ok_or("密码不存在")?,
                 )
             } else {
-                vault
-                    .entries
-                    .iter()
-                    .position(|entry| entry.password == password)
+                if requested_id.is_some() {
+                    return Err("新增密码时不可指定编号；请使用vault_update".into());
+                }
+                None
             };
-            let id = if let Some(index) = index {
-                vault.entries[index].label = label.into();
+            if vault
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(index, entry)| Some(index) != position && entry.password == password)
+            {
+                return Err("相同密码已存在，请编辑原条目".into());
+            }
+            let id = if let Some(index) = position {
+                let label = payload["label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| vault.entries[index].label.clone());
+                vault.entries[index].label = label;
                 vault.entries[index].password = password.into();
                 vault.entries[index].id.clone()
             } else {
                 let id = fresh_id();
+                let label = payload["label"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("未命名密码 {}", &id));
                 vault.entries.push(Entry {
                     id: id.clone(),
-                    label: label.into(),
+                    label,
                     password: password.into(),
                     last_used: 0,
                 });
                 id
             };
-            // Updating an existing entry must not leave a duplicate plaintext password.
-            vault
-                .entries
-                .retain(|entry| entry.id == id || entry.password != password);
             save(path, &vault)?;
             Ok(json!(id))
         }
@@ -291,22 +392,98 @@ pub fn command(path: &Path, name: &str, payload: Value) -> Result<Value, String>
 mod tests {
     use super::*;
     #[test]
+    fn ten_entries_restart_duplicate_edit_delete_and_legacy_backup() {
+        let root =
+            std::env::temp_dir().join(format!("quickextract-vault-legacy-test-{}", fresh_id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("passwords.dat");
+        // Simulate an existing pre-versioned encrypted vault without touching user files.
+        let legacy = json!({"entries":[{"id":"old","label":"旧备注","password":"old-secret","last_used":0}],"auto_fill":false,"ask_save":false,"last_id":null});
+        let original = crypt(&serde_json::to_vec(&legacy).unwrap(), false).unwrap();
+        fs::write(&path, &original).unwrap();
+        assert_eq!(
+            command(&path, "vault_read", json!({"id":"old"})).unwrap(),
+            "old-secret"
+        );
+        let mut ids = Vec::new();
+        for index in 0..10 {
+            let id = command(
+                &path,
+                "vault_save",
+                json!({"label":"","password":format!("unique-{index}")}),
+            )
+            .unwrap();
+            ids.push(id.as_str().unwrap().to_owned());
+        }
+        assert_eq!(
+            fs::read(path.with_extension("dat.legacy.bak")).unwrap(),
+            original
+        );
+        let reopened = command(&path, "vault_list", json!({})).unwrap();
+        assert_eq!(reopened["entries"].as_array().unwrap().len(), 11);
+        let names: std::collections::HashSet<_> = reopened["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["label"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names.len(), 11);
+        assert!(command(&path, "vault_save", json!({"password":"unique-0"})).is_err());
+        assert!(command(
+            &path,
+            "vault_update",
+            json!({"id":ids[1],"password":"unique-0"})
+        )
+        .is_err());
+        assert_eq!(
+            command(
+                &path,
+                "vault_update",
+                json!({"id":ids[1],"label":"renamed","password":"new-secret"})
+            )
+            .unwrap(),
+            ids[1]
+        );
+        assert_eq!(
+            command(&path, "vault_read", json!({"id":ids[1]})).unwrap(),
+            "new-secret"
+        );
+        command(&path, "vault_delete", json!({"ids":[ids[0],"old"]})).unwrap();
+        assert_eq!(
+            command(&path, "vault_list", json!({})).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+        assert_eq!(
+            fs::read(path.with_extension("dat.legacy.bak")).unwrap(),
+            original
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn isolated_dpapi_vault_roundtrip_and_corruption() {
         let root = std::env::temp_dir().join(format!("quickextract-vault-test-{}", fresh_id()));
         let path = root.join("passwords.dat");
-        let save_entry = |id: Option<&str>, label: &str, password: &str| {
+        let save_entry = |label: &str, password: &str| {
             command(
                 &path,
                 "vault_save",
-                json!({"id":id,"label":label,"password":password}),
+                json!({"label":label,"password":password}),
             )
             .unwrap()
             .as_str()
             .unwrap()
             .to_string()
         };
-        let id = save_entry(None, "中文标签", "测试密码α-123");
-        assert_eq!(id, save_entry(None, "更新标签", "测试密码α-123"));
+        let id = save_entry("中文标签", "测试密码α-123");
+        assert!(command(
+            &path,
+            "vault_save",
+            json!({"label":"更新标签","password":"测试密码α-123"})
+        )
+        .is_err());
         assert_eq!(
             command(&path, "vault_list", json!({})).unwrap()["entries"]
                 .as_array()
@@ -322,7 +499,15 @@ mod tests {
             .unwrap()
             .windows("测试密码α-123".len())
             .any(|v| v == "测试密码α-123".as_bytes()));
-        save_entry(Some(&id), "已修改", "新密码β");
+        assert_eq!(
+            command(
+                &path,
+                "vault_update",
+                json!({"id":id,"label":"已修改","password":"新密码β"})
+            )
+            .unwrap(),
+            id
+        );
         command(
             &path,
             "vault_settings",
@@ -335,6 +520,10 @@ mod tests {
             id
         );
         assert!(load(&path).unwrap().auto_fill);
+        assert!(
+            path.with_extension("dat.legacy.bak").exists() == false,
+            "new vault does not need legacy backup"
+        );
         command(&path, "vault_delete", json!({"ids":[id]})).unwrap();
         assert!(load(&path).unwrap().entries.is_empty());
         fs::write(&path, b"corrupt").unwrap();

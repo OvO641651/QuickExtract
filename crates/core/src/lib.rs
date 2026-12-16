@@ -63,6 +63,9 @@ pub struct Request {
     pub nested_min_bytes: u64,
     #[serde(default)]
     pub compact_dirs: bool,
+    /// If set, unpack temporary files on this volume before committing to output.
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Report {
@@ -210,14 +213,143 @@ fn detect_archive(path: &Path) -> Result<Option<ArchiveKind>> {
 }
 
 fn output_io_error(action: &str, path: &Path, error: std::io::Error) -> anyhow::Error {
-    if error.raw_os_error() == Some(5) {
+    let raw = error.raw_os_error().or_else(|| {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error)
+    });
+    let code = raw
+        .map(|code| format!("，系统码 {code}"))
+        .unwrap_or_default();
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
         anyhow!(
-            "{action} {}: {error}。没有写入权限，请选择其他可写的输出目录。",
+            "{action} {}: 工作进程无法写入，请更换可写输出目录{code}",
             path.display()
         )
     } else {
-        anyhow!("{action} {}: {error}", path.display())
+        anyhow!("{action} {}: {error}{code}", path.display())
     }
+}
+
+/// Exercise the output volume as the worker's actual identity, without modifying
+/// any pre-existing entry. A missing output is tested at its nearest existing parent.
+/// The returned capacity is the space available to this process, not total volume size.
+pub fn probe_output(output: &Path) -> Result<u64> {
+    let absolute = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| output_io_error("确定输出路径", output, e))?
+            .join(output)
+    };
+    let mut existing = absolute.as_path();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if is_link(&meta) {
+                    return Err(anyhow!(
+                        "检查输出路径 {}: 禁止链接或重解析点",
+                        existing.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(anyhow!("检查输出路径 {}: 不是目录", existing.display()));
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or_else(|| {
+                    anyhow!("检查输出路径 {}: 无法定位现有父目录", absolute.display())
+                })?;
+            }
+            Err(error) => return Err(output_io_error("检查输出路径", existing, error)),
+        }
+    }
+    for ancestor in existing.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let meta = fs::symlink_metadata(ancestor)
+            .map_err(|error| output_io_error("检查输出路径", ancestor, error))?;
+        if is_link(&meta) {
+            return Err(anyhow!(
+                "检查输出路径 {}: 禁止链接或重解析点",
+                ancestor.display()
+            ));
+        }
+    }
+    let sandbox = tempfile::Builder::new()
+        .prefix(".quickextract-probe-")
+        .tempdir_in(existing)
+        .map_err(|error| output_io_error("创建探测临时目录", existing, error))?;
+    let first = sandbox.path().join("write");
+    let second = sandbox.path().join("renamed");
+    let payload = b"quickextract disk probe";
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&first)
+        .map_err(|error| output_io_error("创建探测文件", &first, error))?;
+    file.write_all(payload)
+        .and_then(|_| file.sync_all())
+        .map_err(|error| output_io_error("写入探测文件", &first, error))?;
+    drop(file);
+    let read = fs::read(&first).map_err(|error| output_io_error("读取探测文件", &first, error))?;
+    if read != payload {
+        return Err(anyhow!("校验探测文件 {}: 读写数据不一致", first.display()));
+    }
+    fs::rename(&first, &second)
+        .map_err(|error| output_io_error("重命名探测文件", &second, error))?;
+    fs::remove_file(&second).map_err(|error| output_io_error("删除探测文件", &second, error))?;
+    let available = available_space(existing)
+        .map_err(|error| output_io_error("查询可用空间", existing, error))?;
+    sandbox
+        .close()
+        .map_err(|error| output_io_error("删除探测临时目录", existing, error))?;
+    Ok(available)
+}
+
+#[cfg(windows)]
+fn available_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available = 0;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(not(windows))]
+fn available_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut data = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), data.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let data = unsafe { data.assume_init() };
+    Ok((data.f_bavail as u64).saturating_mul(data.f_frsize as u64))
 }
 
 fn create_result_marker(root: &Path) -> Result<()> {
@@ -243,9 +375,22 @@ fn create_result_marker(root: &Path) -> Result<()> {
 }
 
 fn checked_directory(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if !parent.is_dir() {
-            checked_directory(parent)?;
+    // Check every existing ancestor *before* creating anything; never traverse
+    // an existing link just to discover it after writing through that link.
+    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(component) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(anyhow!(
+                    "检查输出目录 {}: 禁止链接或重解析点",
+                    component.display()
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(anyhow!("检查输出目录 {}: 不是目录", component.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(output_io_error("检查输出目录", component, error)),
         }
     }
     fs::create_dir_all(path).map_err(|error| output_io_error("创建输出目录", path, error))?;
@@ -254,7 +399,7 @@ fn checked_directory(path: &Path) -> Result<()> {
             .map_err(|error| output_io_error("检查输出目录", component, error))?;
         if is_link(&metadata) {
             return Err(anyhow!(
-                "输出目录包含链接或重解析点: {}",
+                "检查输出目录 {}: 禁止链接或重解析点",
                 component.display()
             ));
         }
@@ -395,6 +540,159 @@ fn hide_window(command: &mut Command) {
     }
 }
 
+fn staging_dir(req: &Request, default: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    let base = req.temp_dir.as_deref().unwrap_or(default);
+    checked_directory(base)?;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(base)
+        .map_err(|error| output_io_error("创建独立临时目录", base, error))
+}
+
+#[cfg(windows)]
+fn move_same_volume(source: &Path, target: &Path, overwrite: bool) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    }
+    let source_wide: Vec<u16> = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target_wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // MOVEFILE_REPLACE_EXISTING only; never COPY_ALLOWED (which is non-atomic).
+    let flags = if overwrite { 1 } else { 0 };
+    if unsafe { MoveFileExW(source_wide.as_ptr(), target_wide.as_ptr(), flags) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn move_same_volume(source: &Path, target: &Path, overwrite: bool) -> std::io::Result<()> {
+    if !overwrite && target.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "target exists",
+        ));
+    }
+    fs::rename(source, target)
+}
+
+fn checksum(path: &Path) -> Result<(u64, u32)> {
+    let mut file =
+        File::open(path).map_err(|error| output_io_error("读取待提交文件", path, error))?;
+    let mut hash = crc32fast::Hasher::new();
+    let mut len = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|error| output_io_error("校验待提交文件", path, error))?;
+        if n == 0 {
+            break;
+        }
+        len = len
+            .checked_add(n as u64)
+            .ok_or_else(|| anyhow!("校验文件 {}: 长度溢出", path.display()))?;
+        hash.update(&buffer[..n]);
+    }
+    Ok((len, hash.finalize()))
+}
+
+/// Commit using a sibling temporary file: cross-volume copying cannot leave a
+/// partial visible target, and the staged source is never removed before success.
+fn commit_file(staged: &Path, out: &Path, overwrite: bool) -> Result<()> {
+    if let Some(parent) = out.parent() {
+        checked_directory(parent)?;
+    }
+    let existing = match fs::symlink_metadata(out) {
+        Ok(meta) => {
+            if is_link(&meta) || !meta.is_file() {
+                return Err(anyhow!(
+                    "检查目标文件 {}: 禁止链接或非普通文件",
+                    out.display()
+                ));
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(output_io_error("检查目标文件", out, error)),
+    };
+    if existing && !overwrite {
+        return Err(anyhow!("提交目标文件 {}: 文件已存在", out.display()));
+    }
+    match move_same_volume(staged, out, overwrite) {
+        Ok(()) => return Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(17) => {} // ERROR_NOT_SAME_DEVICE
+        #[cfg(not(windows))]
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {}
+        Err(error) => return Err(output_io_error("移动已解压文件", out, error)),
+    }
+    let parent = out
+        .parent()
+        .ok_or_else(|| anyhow!("提交目标文件 {}: 没有父目录", out.display()))?;
+    let source_len = fs::metadata(staged)
+        .map_err(|error| output_io_error("检查待提交文件", staged, error))?
+        .len();
+    let available =
+        available_space(parent).map_err(|error| output_io_error("查询可用空间", parent, error))?;
+    if available < source_len {
+        return Err(anyhow!(
+            "复制到 {}: 可用空间不足 (需要 {source_len} 字节，可用 {available} 字节)",
+            out.display()
+        ));
+    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".quickextract-commit-")
+        .tempfile_in(parent)
+        .map_err(|error| output_io_error("创建提交临时文件", parent, error))?;
+    let mut source =
+        File::open(staged).map_err(|error| output_io_error("打开待提交文件", staged, error))?;
+    let mut hash = crc32fast::Hasher::new();
+    let mut copied = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = source
+            .read(&mut buffer)
+            .map_err(|error| output_io_error("读取待提交文件", staged, error))?;
+        if n == 0 {
+            break;
+        }
+        temporary
+            .write_all(&buffer[..n])
+            .map_err(|error| output_io_error("复制提交文件", out, error))?;
+        hash.update(&buffer[..n]);
+        copied += n as u64;
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| output_io_error("同步提交文件", out, error))?;
+    if copied != source_len || checksum(temporary.path())? != (copied, hash.finalize()) {
+        return Err(anyhow!("校验复制文件 {}: 内容不一致", out.display()));
+    }
+    if overwrite {
+        temporary
+            .persist(out)
+            .map(|_| ())
+            .map_err(|error| output_io_error("提交新文件", out, error.error))
+    } else {
+        temporary
+            .persist_noclobber(out)
+            .map(|_| ())
+            .map_err(|error| output_io_error("提交新文件", out, error.error))
+    }
+}
+
 fn process_extracted_file(
     staged: &Path,
     out: &Path,
@@ -413,12 +711,11 @@ fn process_extracted_file(
             report.skipped += 1;
             return Ok(());
         }
-        if out.exists() && !out.is_dir() && req.overwrite {
-            let metadata = fs::symlink_metadata(out)?;
-            if is_link(&metadata) || !metadata.is_file() {
-                return Err(anyhow!("unsafe existing destination: {}", out.display()));
-            }
-            fs::remove_file(out)?;
+        if out.exists() && !out.is_dir() {
+            return Err(anyhow!(
+                "解压到 {}: 目标已是文件，不能作为目录",
+                out.display()
+            ));
         }
         extract_archive(staged, out, req, depth + 1, report)?;
     } else {
@@ -434,14 +731,7 @@ fn process_extracted_file(
         if let Some(parent) = out.parent() {
             checked_directory(parent)?;
         }
-        if out.exists() {
-            let metadata = fs::symlink_metadata(out)?;
-            if is_link(&metadata) || !metadata.is_file() {
-                return Err(anyhow!("unsafe existing destination: {}", out.display()));
-            }
-            fs::remove_file(out)?;
-        }
-        fs::rename(staged, out)?;
+        commit_file(staged, out, req.overwrite)?;
         report.entries += 1;
         report.outputs.push(out.to_string_lossy().into_owned());
     }
@@ -461,12 +751,10 @@ fn extract_zip_archive(
     checked_directory(dest)?;
     let mut archive = ZipArchive::new(File::open(src)?)?;
     report.archive_count += 1;
-    let stage = tempfile::Builder::new()
-        .prefix(".quickextract-")
-        .tempdir_in(dest)?;
+    let stage = staging_dir(req, dest, ".quickextract-")?;
     let mut staged_files = Vec::new();
     for index in 0..archive.len() {
-        if report.entries >= req.limits.max_entries {
+        if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
             return Err(anyhow!("maximum entries exceeded"));
         }
         let mut entry = match &req.password {
@@ -538,9 +826,7 @@ fn extract_7zip_archive(
     let engine = find_7zip().ok_or_else(|| {
         anyhow!("7z/RAR engine (7z.exe) is unavailable. Install 7-Zip or place it under 7zip/ next to the worker.")
     })?;
-    let stage = tempfile::Builder::new()
-        .prefix(".quickextract-7z-")
-        .tempdir_in(dest)?;
+    let stage = staging_dir(req, dest, ".quickextract-7z-")?;
     let extraction_root = stage.path().join("extract");
     fs::create_dir_all(&extraction_root)?;
     let mut command = Command::new(&engine);
@@ -609,16 +895,27 @@ fn extract_7zip_archive(
     }
     report.archive_count += 1;
     report.engine = "rust-zip+7zip".into();
-    let files: Vec<PathBuf> = WalkDir::new(&extraction_root)
-        .follow_links(false)
-        .into_iter()
-        .map(|entry| entry.map(|entry| entry.into_path()))
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|path| path.is_file())
-        .collect();
+    let mut files = Vec::new();
+    for entry in WalkDir::new(&extraction_root).follow_links(false) {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|error| output_io_error("检查解压中间文件", path, error))?;
+        if is_link(&metadata) {
+            return Err(anyhow!(
+                "检查解压中间文件 {}: 禁止链接或重解析点",
+                path.display()
+            ));
+        }
+        if metadata.is_file() {
+            files.push(path.to_path_buf());
+        }
+    }
     let mut staged_files = Vec::new();
     for staged in files {
+        if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
+            return Err(anyhow!("maximum entries exceeded"));
+        }
         let size = fs::metadata(&staged)?.len();
         report.bytes = report
             .bytes
@@ -672,9 +969,7 @@ fn extract_compact_archive(
         .parent()
         .ok_or_else(|| anyhow!("missing result directory"))?;
     checked_directory(base)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".quickextract-compact-")
-        .tempdir_in(base)?;
+    let stage = staging_dir(req, base, ".quickextract-compact-")?;
     let stage_dest = stage.path().join("result");
     let mut staged_report = Report {
         bytes: report.bytes,
@@ -721,16 +1016,7 @@ fn extract_compact_archive(
         moves.push((source, output));
     }
     for (source, output) in moves {
-        if output.exists() {
-            fs::remove_file(&output)?;
-        }
-        fs::rename(&source, &output).with_context(|| {
-            format!(
-                "move compacted file {} to {}",
-                source.display(),
-                output.display()
-            )
-        })?;
+        commit_file(&source, &output, req.overwrite)?;
         report.outputs.push(output.to_string_lossy().into_owned());
         report.entries += 1;
     }
@@ -833,6 +1119,10 @@ pub fn extract(req: &Request) -> Result<Report> {
         vec![input_canonical.clone()]
     };
     if !sources.is_empty() {
+        probe_output(&req.output)?;
+        if let Some(temp) = &req.temp_dir {
+            probe_output(temp)?;
+        }
         checked_directory(&output_absolute)
             .with_context(|| format!("prepare output directory {}", output_absolute.display()))?;
         if equal_paths {
@@ -954,7 +1244,46 @@ mod tests {
             engine: Some("auto".into()),
             nested_min_bytes: 0,
             compact_dirs: false,
+            temp_dir: None,
         }
+    }
+
+    #[test]
+    fn probe_missing_output_uses_existing_parent_and_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let desired = temp.path().join("not-yet-created/deeper");
+        let bytes = probe_output(&desired).unwrap();
+        assert!(bytes > 0);
+        assert!(!desired.exists());
+        assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn extraction_with_separate_temp_directory_preserves_existing_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("archive.zip");
+        let output = temp.path().join("output");
+        let scratch = temp.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(&source).unwrap());
+        zip.start_file("note.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"new payload").unwrap();
+        zip.finish().unwrap();
+        fs::create_dir_all(output.join("archive.zip")).unwrap();
+        let target = output.join("archive.zip/note.txt");
+        fs::write(&target, b"original payload").unwrap();
+        let mut req = request(&source, &output);
+        req.temp_dir = Some(scratch.clone());
+        let skipped = extract(&req).unwrap();
+        assert_eq!(skipped.skipped, 1);
+        assert_eq!(fs::read(&target).unwrap(), b"original payload");
+        req.overwrite = true;
+        let done = extract(&req).unwrap();
+        assert_eq!(done.outputs.len(), 1);
+        assert_eq!(fs::read(&target).unwrap(), b"new payload");
+        assert!(source.exists());
+        assert!(fs::read_dir(&scratch).unwrap().next().is_none());
     }
 
     #[test]
@@ -1008,7 +1337,8 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("创建输出目录"));
         assert!(text.contains("E:/example/output") || text.contains("E:\\example\\output"));
-        assert!(text.contains("请选择其他可写的输出目录"));
+        assert!(text.contains("工作进程无法写入，请更换可写输出目录"));
+        assert!(text.contains("系统码 5"));
     }
 
     #[test]

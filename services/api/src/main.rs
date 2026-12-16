@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env,
-    path::{Component, PathBuf},
+    path::{Component, Path as FsPath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -415,6 +415,52 @@ async fn result(State(a): State<App>, Path(id): Path<String>) -> Response {
         .body(Body::from_stream(tokio_util::io::ReaderStream::new(f)))
         .unwrap_or_else(|_| bad(StatusCode::INTERNAL_SERVER_ERROR, "response error"))
 }
+async fn worker_ready(worker: &FsPath, scratch: &FsPath) -> bool {
+    let mut child = match Command::new(worker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let probe = json!({"id":"health","op":"probe_output","output":scratch});
+    let verified = async {
+        let mut stdin = child.stdin.take()?;
+        stdin
+            .write_all(format!("{probe}\n").as_bytes())
+            .await
+            .ok()?;
+        drop(stdin);
+        let mut line = String::new();
+        let mut stdout = BufReader::new(child.stdout.take()?);
+        stdout.read_line(&mut line).await.ok()?;
+        let reply = serde_json::from_str::<Value>(&line).ok()?;
+        Some(reply.get("id")?.as_str()? == "health" && reply.get("ok")?.as_bool()? == true)
+    };
+    let ready = matches!(
+        tokio::time::timeout(Duration::from_secs(5), verified).await,
+        Ok(Some(true))
+    );
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    ready
+}
+
+async fn health(State(a): State<App>) -> Response {
+    let ready =
+        a.scratch.is_dir() && a.worker.is_file() && worker_ready(&a.worker, &a.scratch).await;
+    let status = if ready { "ready" } else { "unavailable" };
+    let code = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(json!({"service":"quickextract","status":status,"version":env!("CARGO_PKG_VERSION"),"worker_ready":ready}))).into_response()
+}
+
 #[cfg(windows)]
 fn open_in_browser(target: &str) {
     use std::os::windows::ffi::OsStrExt;
@@ -482,7 +528,6 @@ async fn main() {
     let scratch = env::var_os("QUICKEXTRACT_SCRATCH")
         .map(PathBuf::from)
         .unwrap_or_else(|| runtime_dir.join("scratch"));
-    let scratch_shortcut_dir = scratch.clone();
     let bundled_worker = runtime_dir.join("quickextract-worker.exe");
     let worker = env::var_os("QUICKEXTRACT_WORKER")
         .map(PathBuf::from)
@@ -494,10 +539,20 @@ async fn main() {
             }
         });
     fs::create_dir_all(&scratch).await.expect("scratch");
-    if let Ok(mut entries) = fs::read_dir(&scratch).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let _ = fs::remove_dir_all(entry.path()).await;
-        }
+    // Never sweep scratch on startup: other running API instances may own entries here.
+    if !web.join("index.html").is_file() {
+        eprintln!("Web interface is unavailable");
+        std::process::exit(1);
+    }
+    let scratch_probe = scratch.join(format!(".probe-{}", std::process::id()));
+    if fs::write(&scratch_probe, b"ready").await.is_err() {
+        eprintln!("Scratch directory is not writable");
+        std::process::exit(1);
+    }
+    let _ = fs::remove_file(&scratch_probe).await;
+    if !worker_ready(&worker, &scratch).await {
+        eprintln!("Extraction worker is unavailable or output directory cannot be used");
+        std::process::exit(1);
     }
     let port_env_set = env::var_os("QUICKEXTRACT_PORT").is_some();
     let port = env::var("QUICKEXTRACT_PORT").unwrap_or_else(|_| "18787".into());
@@ -511,6 +566,7 @@ async fn main() {
         slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
     };
     let api = Router::new()
+        .route("/api/health", get(health))
         .route("/api/tasks", post(submit))
         .route("/api/tasks/:id", get(get_task))
         .route("/api/tasks/:id/cancel", post(cancel))
@@ -536,14 +592,17 @@ async fn main() {
     };
     let url = format!("http://{}", listener.local_addr().unwrap());
     eprintln!("listening at {url}");
-    if should_open_browser {
-        let shortcut = scratch_shortcut_dir.join("quickextract-web.url");
-        let shortcut_contents = format!("[InternetShortcut]\r\nURL={url}\r\n");
-        if fs::write(&shortcut, shortcut_contents).await.is_ok() {
-            open_in_browser(&shortcut.to_string_lossy());
-        } else {
-            open_in_browser(&url);
+    // An instance-specific ready file is written only after all dependencies and the
+    // listener are ready. Ownership stays with the caller; never overwrite a peer's file.
+    if let Some(path) = env::var_os("QUICKEXTRACT_READY_FILE").map(PathBuf::from) {
+        let ready = json!({"pid":std::process::id(),"url":url,"service":"quickextract","status":"ready","version":env!("CARGO_PKG_VERSION"),"worker_ready":true});
+        if let Err(error) = fs::write(&path, ready.to_string()).await {
+            eprintln!("Cannot report ready signal: {error}");
+            std::process::exit(1);
         }
+    }
+    if should_open_browser {
+        open_in_browser(&url);
     }
     axum::serve(listener, app).await.expect("server")
 }

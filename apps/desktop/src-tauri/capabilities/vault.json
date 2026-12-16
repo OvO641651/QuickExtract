@@ -1,0 +1,5 @@
+{
+  "identifier": "desktop-vault",
+  "windows": ["vault"],
+  "permissions": ["core:event:default"]
+}

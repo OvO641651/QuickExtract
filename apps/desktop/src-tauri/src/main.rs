@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tauri::State;
+use tauri::{Emitter, Manager, State, WebviewUrl};
 
 #[derive(Clone)]
 struct Task {
@@ -115,6 +115,93 @@ fn worker_path() -> Result<PathBuf, String> {
     Ok(app_directory()?.join("quickextract-worker.exe"))
 }
 
+fn worker_temp_dir(config: &Value) -> Result<Option<String>, String> {
+    match config["temp_mode"].as_str().unwrap_or("auto") {
+        "auto" | "output" => Ok(None),
+        "app" => Ok(Some(
+            data_directory()?
+                .join("temp")
+                .to_string_lossy()
+                .into_owned(),
+        )),
+        "custom" => config["temp_dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && Path::new(path).is_absolute())
+            .map(|path| Some(path.to_owned()))
+            .ok_or_else(|| "请选择有效的绝对临时目录".into()),
+        _ => Err("无效的临时目录模式".into()),
+    }
+}
+
+#[tauri::command]
+async fn probe_output(payload: Value) -> Result<Value, String> {
+    let output = payload["output"]
+        .as_str()
+        .filter(|output| !output.trim().is_empty())
+        .ok_or("请选择输出目录")?
+        .to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = format!(
+            "probe-{}-{}",
+            std::process::id(),
+            PLAN_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut child = Command::new(worker_path()?)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let request = json!({"id":id,"op":"probe_output","output":output});
+        let write = child
+            .stdin
+            .take()
+            .ok_or("解压工作进程无法接收请求")?
+            .write_all(format!("{request}\n").as_bytes());
+        if let Err(error) = write {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.to_string());
+        }
+        // Avoid waiting forever on a hung worker; read its reply while monitoring its exit.
+        let stdout = child.stdout.take().ok_or("解压工作进程未返回结果")?;
+        let reader = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            stdout
+                .take(1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes)
+        });
+        let began = Instant::now();
+        loop {
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                break;
+            }
+            if began.elapsed() >= Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("探测输出目录超时".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let bytes = reader
+            .join()
+            .map_err(|_| "读取探测结果失败")?
+            .map_err(|e| e.to_string())?;
+        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "探测结果格式无效")?;
+        if response["id"] != id || !response["ok"].is_boolean() {
+            return Err("探测结果与请求不匹配".into());
+        }
+        Ok(response)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn start_task(
     config: Value,
@@ -129,6 +216,7 @@ fn start_task(
         .as_str()
         .filter(|p| !p.trim().is_empty())
         .ok_or("请选择输出目录")?;
+    let temp_dir = worker_temp_dir(&config)?;
     activity.reserve()?;
     let mut reservation = Some(ActivityGuard(activity.inner().clone()));
     let mut tasks = tasks.lock().unwrap();
@@ -141,6 +229,7 @@ fn start_task(
     );
     let request = json!({
         "id":id,"input":input,"output":output,"password":config["password"],
+        "temp_dir":temp_dir,
         "overwrite":config["overwrite"].as_bool().unwrap_or(false),
         "compact_dirs":config["compact_dirs"].as_bool().unwrap_or(false),
         "media":config["media"].as_str().unwrap_or("image"),
@@ -247,7 +336,7 @@ fn start_task(
             let failures = report["failures"].as_u64().unwrap_or(0);
             let outcome = report["outcome"]
                 .as_str()
-                .unwrap_or(if success { "completed" } else { "partial" })
+                .unwrap_or(if success { "completed" } else { "failed" })
                 .to_string();
             let password_verified = report["password_verified"].as_bool().unwrap_or(false);
             *snapshot = json!({"id":id,"status":if success {"succeeded"} else {"failed"},"progress":100,"message":message,"error":report["error"],"outcome":outcome,"failures":failures,"password_verified":password_verified,"report":report});
@@ -289,33 +378,100 @@ fn cancel_task(task_id: String, tasks: State<'_, Tasks>) -> Result<(), String> {
     Ok(())
 }
 
-fn vault_call(name: &str, payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
+fn vault_call(
+    name: &str,
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
     let _lock = state.operation.lock().map_err(|_| "密码库暂时不可用")?;
-    vault::command(&state.path, name, payload)
+    let result = vault::command(&state.path, name, payload)?;
+    if matches!(
+        name,
+        "vault_save" | "vault_update" | "vault_delete" | "vault_settings" | "vault_used"
+    ) {
+        // Do not broadcast plaintext passwords or any request data.
+        app.emit("vault-changed", ()).map_err(|e| e.to_string())?;
+    }
+    Ok(result)
 }
 #[tauri::command]
-fn vault_list(payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
-    vault_call("vault_list", payload, state)
+fn vault_list(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_list", payload, state, app)
 }
 #[tauri::command]
-fn vault_read(payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
-    vault_call("vault_read", payload, state)
+fn vault_read(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_read", payload, state, app)
 }
 #[tauri::command]
-fn vault_save(payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
-    vault_call("vault_save", payload, state)
+fn vault_save(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_save", payload, state, app)
 }
 #[tauri::command]
-fn vault_delete(payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
-    vault_call("vault_delete", payload, state)
+fn vault_update(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_update", payload, state, app)
 }
 #[tauri::command]
-fn vault_settings(payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
-    vault_call("vault_settings", payload, state)
+async fn open_vault_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("vault") {
+        window.show().map_err(|e| e.to_string())?;
+        window.unminimize().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let directory = app_directory().map_err(|e| e.to_string())?.join("runtime");
+    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let window = tauri::WebviewWindowBuilder::new(
+        &app,
+        "vault",
+        WebviewUrl::App("index.html?vault=1".into()),
+    )
+    .title("密码管理")
+    .inner_size(680.0, 520.0)
+    .data_directory(directory)
+    .build()
+    .map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn vault_used(payload: Value, state: State<'_, VaultState>) -> Result<Value, String> {
-    vault_call("vault_used", payload, state)
+fn vault_delete(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_delete", payload, state, app)
+}
+#[tauri::command]
+fn vault_settings(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_settings", payload, state, app)
+}
+#[tauri::command]
+fn vault_used(
+    payload: Value,
+    state: State<'_, VaultState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    vault_call("vault_used", payload, state, app)
 }
 
 #[tauri::command]
@@ -428,6 +584,23 @@ mod tests {
         );
     }
     #[test]
+    fn temp_mode_maps_to_optional_worker_path() {
+        assert_eq!(
+            worker_temp_dir(&json!({"temp_mode":"auto","temp_dir":"ignored"})).unwrap(),
+            None
+        );
+        assert_eq!(
+            worker_temp_dir(&json!({"temp_mode":"output","temp_dir":"ignored"})).unwrap(),
+            None
+        );
+        assert_eq!(
+            worker_temp_dir(&json!({"temp_mode":"custom","temp_dir":r"C:\scratch"})).unwrap(),
+            Some(r"C:\scratch".into())
+        );
+        assert!(worker_temp_dir(&json!({"temp_mode":"custom","temp_dir":"relative"})).is_err());
+        assert!(worker_temp_dir(&json!({"temp_mode":"not-a-mode"})).is_err());
+    }
+    #[test]
     fn extraction_and_organization_share_reservation() {
         let activity = Arc::new(Activity::default());
         activity.reserve().unwrap();
@@ -466,9 +639,12 @@ fn main() {
             start_task,
             get_task_status,
             cancel_task,
+            probe_output,
+            open_vault_window,
             vault_list,
             vault_read,
             vault_save,
+            vault_update,
             vault_delete,
             vault_settings,
             vault_used,

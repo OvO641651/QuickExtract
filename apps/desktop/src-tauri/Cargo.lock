@@ -2380,10 +2380,11 @@ dependencies = [
 
 [[package]]
 name = "quickextract-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "crc32fast",
+ "libc",
  "serde",
  "tempfile",
  "walkdir",
@@ -2392,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "quickextract-core",
  "serde",

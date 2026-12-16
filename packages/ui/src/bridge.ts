@@ -7,6 +7,7 @@ export interface TaskConfig {
   overwrite: boolean; delete_source: boolean; media_only: boolean; engine: string;
   media: 'all' | 'image' | 'video'; max_depth: number; max_files: number; max_bytes: number;
   nested_min_bytes: number; compact_dirs: boolean;
+  temp_mode: 'auto' | 'app' | 'output' | 'custom'; temp_dir: string;
 }
 export interface TaskSnapshot {
   id: string; status: string; progress?: number; message?: string;
@@ -66,7 +67,10 @@ export function createBridge(mode: Mode) {
     organizeRecover(): Promise<OrganizeResult> { return invoke('organize_recover', { payload: {} }); },
     vaultList(): Promise<VaultList> { return invoke('vault_list', { payload: {} }); },
     vaultRead(id: string): Promise<string> { return invoke('vault_read', { payload: { id } }); },
-    vaultSave(payload: { id?: string; label: string; password: string }): Promise<string> { return invoke('vault_save', { payload }); },
+    probeOutput(output: string): Promise<{ ok: boolean; error?: string; available_bytes?: number }> { return invoke('probe_output', { payload: { output } }); },
+    openVaultWindow(): Promise<void> { return invoke('open_vault_window'); },
+    vaultSave(payload: { label: string; password: string }): Promise<string> { return invoke('vault_save', { payload }); },
+    vaultUpdate(payload: { id: string; label: string; password: string }): Promise<string> { return invoke('vault_update', { payload }); },
     vaultDelete(ids: string[]): Promise<void> { return invoke('vault_delete', { payload: { ids } }); },
     vaultSettings(auto_fill: boolean, ask_save: boolean): Promise<void> { return invoke('vault_settings', { payload: { auto_fill, ask_save } }); },
     vaultUsed(id: string): Promise<void> { return invoke('vault_used', { payload: { id } }); }
