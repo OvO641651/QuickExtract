@@ -1,4 +1,4 @@
-use quickextract_core::{extract, probe_output_diagnostic, ProbeStep, Request};
+use quickextract_core::{extract, probe_output_diagnostic, Issue, ProbeStep, Report, Request};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -166,17 +166,78 @@ fn token_step() -> ProbeStep {
         detail: "仅 Windows 提供令牌诊断".into(),
     }
 }
+fn fallback_report(request: &Request) -> Report {
+    let source = request
+        .input
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Report {
+        outcome: "failed".into(),
+        message: "解压失败，请检查文件和选项".into(),
+        failures: 1,
+        source_count: 1,
+        error_code: Some("UNKNOWN_ERROR".into()),
+        issues: vec![Issue {
+            source,
+            code: "UNKNOWN_ERROR".into(),
+            message: "解压失败，请检查文件和选项".into(),
+            stage: "prepare".into(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn normalize_worker_report(mut report: Report) -> Report {
+    let low_integrity = token_step().detail.contains("完整性=低完整性");
+    if low_integrity
+        && report.outcome == "failed"
+        && report
+            .issues
+            .iter()
+            .any(|issue| issue.stage == "probe" && issue.code == "ACCESS_DENIED")
+    {
+        let warning = "进程处于低完整性级别，无法写入该目录，请选择独立的可写输出目录";
+        report.error_code = Some("LOW_INTEGRITY".into());
+        report.message = warning.into();
+        for issue in &mut report.issues {
+            if issue.stage == "probe" && issue.code == "ACCESS_DENIED" {
+                issue.code = "LOW_INTEGRITY".into();
+                issue.message = warning.into();
+            }
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fallback_error_is_structured_and_never_echoes_paths_or_secrets() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "input":"C:/private/archive.zip","output":"C:/private/out","password":"dont-print-me"
+        }))
+        .unwrap();
+        let report = fallback_report(&request);
+        let text = serde_json::to_string(&report).unwrap();
+        assert_eq!(report.outcome, "failed");
+        assert_eq!(report.error_code.as_deref(), Some("UNKNOWN_ERROR"));
+        assert!(!text.contains("dont-print-me"));
+        assert!(!text.contains("C:/private"));
+    }
+}
+
 fn main() {
     let stdin = io::stdin();
     let mut out = io::BufWriter::new(io::stdout());
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(x) => x,
-            Err(e) => {
+            Err(_e) => {
                 let _ = writeln!(
                     out,
-                    "{{\"id\":\"\",\"ok\":false,\"error\":{:?}}}",
-                    e.to_string()
+                    "{{\"id\":\"\",\"ok\":false,\"error\":\"输入读取失败\"}}"
                 );
                 break;
             }
@@ -217,28 +278,38 @@ fn main() {
                 }
             }
             Ok(Envelope::Extract { id, request }) => match extract(&request) {
-                Ok(report) => Response {
-                    id,
-                    ok: true,
-                    report: Some(report),
-                    error: None,
-                    available_bytes: None,
-                    steps: None,
-                },
-                Err(err) => Response {
-                    id,
-                    ok: false,
-                    report: None,
-                    error: Some(format!("{err:#}")),
-                    available_bytes: None,
-                    steps: None,
-                },
+                Ok(report) => {
+                    let report = normalize_worker_report(report);
+                    Response {
+                        id,
+                        ok: report.outcome != "failed",
+                        error: if report.outcome == "failed" {
+                            Some(report.message.clone())
+                        } else {
+                            None
+                        },
+                        report: Some(report),
+                        available_bytes: None,
+                        steps: None,
+                    }
+                }
+                Err(_err) => {
+                    let report = fallback_report(&request);
+                    Response {
+                        id,
+                        ok: false,
+                        error: Some(report.message.clone()),
+                        report: Some(report),
+                        available_bytes: None,
+                        steps: None,
+                    }
+                }
             },
-            Err(err) => Response {
+            Err(_err) => Response {
                 id: String::new(),
                 ok: false,
                 report: None,
-                error: Some(format!("请求无效: {err}")),
+                error: Some("请求无效".into()),
                 available_bytes: None,
                 steps: None,
             },

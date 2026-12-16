@@ -209,7 +209,20 @@ async fn probe_output(payload: Value) -> Result<Value, String> {
         if response["id"] != id || !response["ok"].is_boolean() {
             return Err("探测结果与请求不匹配".into());
         }
-        // Forward the complete worker response unchanged, including diagnostic `steps`.
+        // Preserve worker diagnostics and add deployment advice as a distinct field only
+        // when a failed write probe ran under a low-integrity process token.
+        let mut response = response;
+        let low_integrity = response["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|step| {
+                step["name"] == "process_token"
+                    && step["detail"].as_str().is_some_and(|detail| {
+                        detail.contains("完整性=低完整性")
+                    })
+            }));
+        if response["ok"] == false && low_integrity {
+            response["deployment_advice"] = json!("低完整性进程写入受阻：请由用户手动部署完整便携包到固定目录（例如 E:\\QuickExtract）后正常启动；不要提权或修改系统安全策略。");
+        }
         Ok(response)
     })
     .await
@@ -348,12 +361,21 @@ fn start_task(
                     }
                 });
             let failures = report["failures"].as_u64().unwrap_or(0);
+            let issues = report["issues"].as_array().cloned().unwrap_or_default();
+            let error_code = report["error_code"].clone();
+            let low_integrity_write = error_code == "LOW_INTEGRITY"
+                || issues.iter().any(|issue| issue["code"] == "LOW_INTEGRITY");
+            let deployment_advice = if (!success || failures > 0) && low_integrity_write {
+                Some("程序处于低完整性级别且写入失败：请由用户将完整便携包手动安装到固定目录（例如 E:\\QuickExtract）后正常启动；不要提升权限或修改系统安全策略。")
+            } else {
+                None
+            };
             let outcome = report["outcome"]
                 .as_str()
                 .unwrap_or(if success { "completed" } else { "failed" })
                 .to_string();
             let password_verified = report["password_verified"].as_bool().unwrap_or(false);
-            *snapshot = json!({"id":id,"status":if success {"succeeded"} else {"failed"},"progress":100,"message":message,"error":report["error"],"outcome":outcome,"failures":failures,"password_verified":password_verified,"report":report});
+            *snapshot = json!({"id":id,"status":if success {"succeeded"} else {"failed"},"progress":if success && failures == 0 {100} else {0},"message":message,"error":report["error"],"error_code":error_code,"issues":issues,"deployment_advice":deployment_advice,"outcome":outcome,"failures":failures,"password_verified":password_verified,"report":report});
         } else {
             *snapshot = json!({"id":id,"status":"failed","error":"解压工作进程未返回结果"});
         }

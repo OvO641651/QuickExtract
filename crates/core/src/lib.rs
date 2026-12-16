@@ -10,7 +10,141 @@ use std::{
     process::{Command, Stdio},
 };
 use walkdir::WalkDir;
-use zip::ZipArchive;
+use zip::{result::ZipError, ZipArchive};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Issue {
+    pub source: String,
+    pub code: String,
+    pub message: String,
+    pub stage: String,
+}
+
+#[derive(Debug)]
+struct ExtractError(&'static str);
+impl std::fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ExtractError {}
+
+fn issue_message(code: &str) -> &'static str {
+    match code {
+        "PASSWORD_REQUIRED" => "归档需要密码",
+        "WRONG_PASSWORD" => "密码错误",
+        "DECRYPTION_FAILED" => "加密内容解密失败",
+        "NESTED_PASSWORD_ERROR" => "嵌套归档需要不同密码或无法解密",
+        "ARCHIVE_CORRUPTED" => "归档文件损坏或不完整",
+        "UNSUPPORTED_FORMAT" => "不支持的归档格式",
+        "ACCESS_DENIED" => "无权访问文件或目录",
+        "INPUT_NOT_FOUND" => "输入位置不存在，请检查路径或磁盘连接",
+        "OUTPUT_NOT_DIRECTORY" => "输出或临时位置不是目录，请重新选择目录",
+        "LOW_INTEGRITY" => "进程完整性级别不足",
+        "DISK_FULL" => "磁盘可用空间不足",
+        "PATH_TOO_LONG" => "文件路径过长",
+        "FILE_IN_USE" => "文件正在被使用",
+        "ENGINE_MISSING" => "解压引擎不可用",
+        "RESOURCE_LIMIT" => "超过解压资源限制",
+        _ => "解压失败，请检查文件和选项",
+    }
+}
+
+fn error_code(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(code) = cause.downcast_ref::<ExtractError>() {
+            return code.0;
+        }
+        if let Some(zip) = cause.downcast_ref::<ZipError>() {
+            match zip {
+                ZipError::InvalidPassword => return "WRONG_PASSWORD",
+                ZipError::UnsupportedArchive(reason) if *reason == ZipError::PASSWORD_REQUIRED => {
+                    return "PASSWORD_REQUIRED"
+                }
+                ZipError::InvalidArchive(_) => return "ARCHIVE_CORRUPTED",
+                ZipError::UnsupportedArchive(_) => return "UNSUPPORTED_FORMAT",
+                _ => {}
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.raw_os_error() {
+                Some(112 | 28) => return "DISK_FULL",
+                Some(206 | 36) => return "PATH_TOO_LONG",
+                Some(32 | 33) => return "FILE_IN_USE",
+                Some(5 | 13) => return "ACCESS_DENIED",
+                _ => {}
+            }
+            if io.kind() == std::io::ErrorKind::PermissionDenied {
+                return "ACCESS_DENIED";
+            }
+        }
+    }
+    "UNKNOWN_ERROR"
+}
+
+fn zip_error(error: ZipError, encrypted: bool, password: bool) -> anyhow::Error {
+    match error {
+        ZipError::InvalidPassword => ExtractError("WRONG_PASSWORD").into(),
+        ZipError::UnsupportedArchive(reason) if reason == ZipError::PASSWORD_REQUIRED => {
+            ExtractError("PASSWORD_REQUIRED").into()
+        }
+        // A CRC/read failure of encrypted content is ambiguous: do not assert a wrong password.
+        ZipError::InvalidArchive(_) if encrypted && password => {
+            ExtractError("DECRYPTION_FAILED").into()
+        }
+        other => other.into(),
+    }
+}
+
+fn seven_zip_error(text: &str, password: bool) -> &'static str {
+    let text = text.to_ascii_lowercase();
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    if lines
+        .iter()
+        .any(|line| *line == "wrong password" || *line == "incorrect password")
+    {
+        return if password {
+            "WRONG_PASSWORD"
+        } else {
+            "PASSWORD_REQUIRED"
+        };
+    }
+    if lines.iter().any(|line| {
+        *line == "wrong password?"
+            || *line == "incorrect password?"
+            || (line.starts_with("cannot open encrypted archive.")
+                && line.contains("wrong password?"))
+            || (line.starts_with("error: data error in encrypted file.")
+                && line.contains("wrong password?"))
+    }) {
+        return if password {
+            "DECRYPTION_FAILED"
+        } else {
+            "PASSWORD_REQUIRED"
+        };
+    }
+    if !password
+        && (text.contains("enter password")
+            || text.contains("password is required")
+            || text.contains("password required")
+            || text.contains("enter password (will not be echoed)")
+            || text.contains("password:")
+            || text.contains("encrypted file"))
+    {
+        return "PASSWORD_REQUIRED";
+    }
+    if lines.iter().any(|line| {
+        line.starts_with("error:")
+            || line.contains("unexpected end of archive")
+            || line == &"headers error"
+            || line == &"crc failed"
+            || line == &"data error"
+            || line.starts_with("can not open file as archive")
+    }) {
+        return "ARCHIVE_CORRUPTED";
+    }
+    "UNKNOWN_ERROR"
+}
 
 const RESULT_MARKER: &str = ".quickextract-result";
 
@@ -83,6 +217,8 @@ pub struct Report {
     pub message: String,
     pub failures: u64,
     pub password_verified: bool,
+    pub error_code: Option<String>,
+    pub issues: Vec<Issue>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -222,14 +358,15 @@ fn output_io_error(action: &str, path: &Path, error: std::io::Error) -> anyhow::
     let code = raw
         .map(|code| format!("，系统码 {code}"))
         .unwrap_or_default();
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        anyhow!(
+    let detail = if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
             "{action} {}: 工作进程无法写入，请更换可写输出目录{code}",
             path.display()
         )
     } else {
-        anyhow!("{action} {}: {error}{code}", path.display())
-    }
+        format!("{action} {}: {error}{code}", path.display())
+    };
+    anyhow::Error::new(error).context(detail)
 }
 
 /// Exercise the output volume as the worker's actual identity, without modifying
@@ -247,6 +384,7 @@ pub struct ProbeStep {
 pub struct OutputProbe {
     pub ok: bool,
     pub error: Option<String>,
+    pub error_code: Option<String>,
     pub available_bytes: Option<u64>,
     pub steps: Vec<ProbeStep>,
 }
@@ -309,10 +447,7 @@ pub fn probe_output_diagnostic(output: &Path) -> OutputProbe {
                                 ));
                             }
                             if !meta.is_dir() {
-                                return Err(anyhow!(
-                                    "检查输出路径 {}: 不是目录",
-                                    existing.display()
-                                ));
+                                return Err(ExtractError("OUTPUT_NOT_DIRECTORY").into());
                             }
                             break;
                         }
@@ -373,7 +508,7 @@ pub fn probe_output_diagnostic(output: &Path) -> OutputProbe {
             .as_ref()
             .err()
             .or_else(|| directory_result.as_ref().err())
-            .map(|e| anyhow!("{e:#}"));
+            .map(|e| anyhow::Error::new(ExtractError(error_code(e))));
         plain_file = file_result.ok();
         sandbox = directory_result.ok();
         if let Some(error) = first_failure {
@@ -439,13 +574,17 @@ pub fn probe_output_diagnostic(output: &Path) -> OutputProbe {
         let _ = record_probe(
             &mut steps,
             6,
-            cleanup.as_ref().map(|_| ()).map_err(|e| anyhow!("{e:#}")),
+            cleanup
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| anyhow::Error::new(ExtractError(error_code(e)))),
         );
     }
     let failure = result.as_ref().err().or_else(|| cleanup.as_ref().err());
     OutputProbe {
         ok: failure.is_none(),
         error: failure.map(|e| format!("{e:#}")),
+        error_code: failure.map(|e| error_code(e).to_string()),
         available_bytes: result.ok(),
         steps,
     }
@@ -453,11 +592,21 @@ pub fn probe_output_diagnostic(output: &Path) -> OutputProbe {
 
 pub fn probe_output(output: &Path) -> Result<u64> {
     let diagnostic = probe_output_diagnostic(output);
-    match (diagnostic.available_bytes, diagnostic.error) {
-        (Some(bytes), None) => Ok(bytes),
-        (_, Some(error)) => Err(anyhow!(error)),
-        _ => Err(anyhow!("输出探测未完成")),
+    if diagnostic.ok {
+        return diagnostic
+            .available_bytes
+            .ok_or_else(|| anyhow!("输出探测未完成"));
     }
+    let code = diagnostic.error_code.as_deref().unwrap_or("UNKNOWN_ERROR");
+    let code = match code {
+        "ACCESS_DENIED" => "ACCESS_DENIED",
+        "DISK_FULL" => "DISK_FULL",
+        "PATH_TOO_LONG" => "PATH_TOO_LONG",
+        "FILE_IN_USE" => "FILE_IN_USE",
+        "OUTPUT_NOT_DIRECTORY" => "OUTPUT_NOT_DIRECTORY",
+        _ => "UNKNOWN_ERROR",
+    };
+    Err(ExtractError(code).into())
 }
 
 #[cfg(windows)]
@@ -925,7 +1074,16 @@ fn process_extracted_file(
                 out.display()
             ));
         }
-        extract_archive(staged, out, req, depth + 1, report)?;
+        extract_archive(staged, out, req, depth + 1, report).map_err(|error| {
+            if matches!(
+                error_code(&error),
+                "PASSWORD_REQUIRED" | "WRONG_PASSWORD" | "DECRYPTION_FAILED"
+            ) {
+                anyhow::Error::new(ExtractError("NESTED_PASSWORD_ERROR"))
+            } else {
+                error
+            }
+        })?;
     } else {
         if !req.keep_other && !media_ok(staged, &req.media)? {
             report.filtered += 1;
@@ -954,53 +1112,75 @@ fn extract_zip_archive(
     report: &mut Report,
 ) -> Result<()> {
     if depth >= req.limits.max_depth {
-        return Err(anyhow!("maximum archive depth exceeded"));
+        return Err(ExtractError("RESOURCE_LIMIT").into());
     }
     checked_directory(dest)?;
     let mut archive = ZipArchive::new(File::open(src)?)?;
     report.archive_count += 1;
     let stage = staging_dir(req, dest, ".quickextract-")?;
     let mut staged_files = Vec::new();
-    for index in 0..archive.len() {
-        if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
-            return Err(anyhow!("maximum entries exceeded"));
-        }
-        let mut entry = match &req.password {
-            Some(password) if !password.is_empty() => archive
-                .by_index_decrypt(index, password.as_bytes())
-                .map_err(|error| anyhow!("decrypt entry: {error}"))?,
-            _ => archive.by_index(index)?,
-        };
-        let rel = safe_rel(Path::new(entry.name()))?;
-        if entry.is_dir() {
-            checked_directory(&dest.join(rel))?;
-            continue;
-        }
-        let encrypted = entry.encrypted();
-        let staged = stage.path().join(format!("{index}.part"));
-        let mut writer = File::create(&staged)?;
-        let mut buffer = [0u8; 65536];
-        loop {
-            let read = entry.read(&mut buffer)?;
-            if read == 0 {
-                break;
+    let extraction = (|| -> Result<()> {
+        for index in 0..archive.len() {
+            if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
+                return Err(ExtractError("RESOURCE_LIMIT").into());
             }
-            report.bytes = report
-                .bytes
-                .checked_add(read as u64)
-                .ok_or_else(|| anyhow!("byte limit overflow"))?;
-            if report.bytes > req.limits.max_bytes {
-                return Err(anyhow!("maximum output bytes exceeded"));
+            let password = req.password.as_deref().filter(|value| !value.is_empty());
+            let mut entry = match password {
+                Some(password) => archive
+                    .by_index_decrypt(index, password.as_bytes())
+                    .map_err(|error| zip_error(error, true, true))?,
+                None => archive
+                    .by_index(index)
+                    .map_err(|error| zip_error(error, false, false))?,
+            };
+            let rel = safe_rel(Path::new(entry.name()))?;
+            if entry.is_dir() {
+                checked_directory(&dest.join(rel))?;
+                continue;
             }
-            writer.write_all(&buffer[..read])?;
+            let encrypted = entry.encrypted();
+            let staged = stage.path().join(format!("{index}.part"));
+            let mut writer = File::create(&staged)?;
+            let mut buffer = [0u8; 65536];
+            loop {
+                let read = entry.read(&mut buffer).map_err(|error| -> anyhow::Error {
+                    if encrypted
+                        && password.is_some()
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+                        )
+                    {
+                        ExtractError("DECRYPTION_FAILED").into()
+                    } else if error.kind() == std::io::ErrorKind::InvalidData {
+                        ExtractError("ARCHIVE_CORRUPTED").into()
+                    } else {
+                        error.into()
+                    }
+                })?;
+                if read == 0 {
+                    break;
+                }
+                report.bytes = report
+                    .bytes
+                    .checked_add(read as u64)
+                    .ok_or(ExtractError("RESOURCE_LIMIT"))?;
+                if report.bytes > req.limits.max_bytes {
+                    return Err(ExtractError("RESOURCE_LIMIT").into());
+                }
+                writer.write_all(&buffer[..read])?;
+            }
+            drop(writer);
+            if encrypted {
+                report.password_verified = true;
+            }
+            staged_files.push((staged, rel));
         }
-        drop(writer);
-        if encrypted {
-            report.password_verified = true;
-        }
-        staged_files.push((staged, rel));
-    }
-    deliver_staged_files(&staged_files, dest, req, depth, report)
+        Ok(())
+    })();
+    // Previously validated entries remain usable even if a later ZIP entry fails.
+    deliver_staged_files(&staged_files, dest, req, depth, report)?;
+    extraction
 }
 
 fn deliver_staged_files(
@@ -1028,12 +1208,10 @@ fn extract_7zip_archive(
     report: &mut Report,
 ) -> Result<()> {
     if depth >= req.limits.max_depth {
-        return Err(anyhow!("maximum archive depth exceeded"));
+        return Err(ExtractError("RESOURCE_LIMIT").into());
     }
     checked_directory(dest)?;
-    let engine = find_7zip().ok_or_else(|| {
-        anyhow!("7z/RAR engine (7z.exe) is unavailable. Install 7-Zip or place it under 7zip/ next to the worker.")
-    })?;
+    let engine = find_7zip().ok_or(ExtractError("ENGINE_MISSING"))?;
     let stage = staging_dir(req, dest, ".quickextract-7z-")?;
     let extraction_root = stage.path().join("extract");
     fs::create_dir_all(&extraction_root)?;
@@ -1072,37 +1250,26 @@ fn extract_7zip_archive(
     hide_window(&mut command);
     let output = command
         .output()
-        .map_err(|error| anyhow!("failed to start 7z engine: {error}"))?;
+        .map_err(|error| anyhow::Error::new(error).context("failed to start 7z engine"))?;
+    let mut engine_failure = None;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let combined = format!("{stdout}\n{stderr}");
-        let tail: Vec<&str> = combined
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        let mut detail = tail
-            .iter()
-            .rev()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        if let Some(password) = req.password.as_ref().filter(|s| !s.is_empty()) {
-            detail = detail.replace(password, "[redacted]");
-        }
-        return Err(anyhow!(
-            "7z engine could not extract {} (exit {}): {}",
-            src.display(),
-            output.status.code().unwrap_or(-1),
-            detail
+        // Engine output is untrusted (may contain filenames/passwords): classify in memory only.
+        // Password prompts can precede hundreds of lines of diagnostics.
+        let detail = combined;
+        engine_failure = Some(seven_zip_error(
+            &detail,
+            req.password.as_ref().is_some_and(|value| !value.is_empty()),
         ));
     }
     report.archive_count += 1;
     report.engine = "rust-zip+7zip".into();
+    // On engine failure extracted stage files may be truncated; do not publish them.
+    if let Some(code) = engine_failure {
+        return Err(ExtractError(code).into());
+    }
     let mut files = Vec::new();
     for entry in WalkDir::new(&extraction_root).follow_links(false) {
         let entry = entry?;
@@ -1122,7 +1289,7 @@ fn extract_7zip_archive(
     let mut staged_files = Vec::new();
     for staged in files {
         if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
-            return Err(anyhow!("maximum entries exceeded"));
+            return Err(ExtractError("RESOURCE_LIMIT").into());
         }
         let size = fs::metadata(&staged)?.len();
         report.bytes = report
@@ -1130,7 +1297,7 @@ fn extract_7zip_archive(
             .checked_add(size)
             .ok_or_else(|| anyhow!("byte limit overflow"))?;
         if report.bytes > req.limits.max_bytes {
-            return Err(anyhow!("maximum output bytes exceeded"));
+            return Err(ExtractError("RESOURCE_LIMIT").into());
         }
         let relative = staged
             .strip_prefix(&extraction_root)
@@ -1164,7 +1331,8 @@ fn extract_7zip_archive(
             }
         }
     }
-    deliver_staged_files(&staged_files, dest, req, depth, report)
+    deliver_staged_files(&staged_files, dest, req, depth, report)?;
+    Ok(())
 }
 
 fn extract_compact_archive(
@@ -1184,7 +1352,7 @@ fn extract_compact_archive(
         entries: report.entries,
         ..Default::default()
     };
-    extract_archive(src, &stage_dest, req, 0, &mut staged_report)?;
+    let extraction = extract_archive(src, &stage_dest, req, 0, &mut staged_report);
     let files: Vec<PathBuf> = staged_report
         .outputs
         .iter()
@@ -1237,7 +1405,7 @@ fn extract_compact_archive(
     if staged_report.engine == "rust-zip+7zip" {
         report.engine = staged_report.engine;
     }
-    Ok(())
+    extraction
 }
 
 fn extract_archive(
@@ -1257,9 +1425,9 @@ fn extract_archive(
     }
 }
 
-pub fn extract(req: &Request) -> Result<Report> {
+fn extract_inner(req: &Request) -> Result<Report> {
     if !req.input.exists() {
-        return Err(anyhow!("input does not exist: {}", req.input.display()));
+        return Err(ExtractError("INPUT_NOT_FOUND").into());
     }
     if !req.input.is_file() && !req.input.is_dir() {
         return Err(anyhow!(
@@ -1326,26 +1494,58 @@ pub fn extract(req: &Request) -> Result<Report> {
         }
         vec![input_canonical.clone()]
     };
-    if !sources.is_empty() {
-        probe_output(&req.output)?;
-        if let Some(temp) = &req.temp_dir {
-            probe_output(temp)?;
-        }
-        checked_directory(&output_absolute)
-            .with_context(|| format!("prepare output directory {}", output_absolute.display()))?;
-        if equal_paths {
-            checked_directory(&result_root)
-                .with_context(|| format!("prepare result directory {}", result_root.display()))?;
-            create_result_marker(&result_root)?;
-        }
-    }
     let mut report = Report {
         engine: "rust-zip".into(),
         result_root: public_path(&result_root),
         source_count: sources.len() as u64,
         ..Default::default()
     };
-    let mut first_failure = None;
+    if !sources.is_empty() {
+        let preparation = (|| -> Result<()> {
+            probe_output(&req.output)?;
+            if let Some(temp) = &req.temp_dir {
+                probe_output(temp)?;
+            }
+            checked_directory(&output_absolute).with_context(|| {
+                format!("prepare output directory {}", output_absolute.display())
+            })?;
+            if equal_paths {
+                checked_directory(&result_root).with_context(|| {
+                    format!("prepare result directory {}", result_root.display())
+                })?;
+                create_result_marker(&result_root)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = preparation {
+            let code = error_code(&error);
+            report.failures = report.source_count;
+            report.error_code = Some(code.into());
+            report.outcome = "failed".into();
+            report.message = format!(
+                "输出准备失败：{} 个归档未能解压；{}",
+                report.failures,
+                issue_message(code)
+            );
+            report.issues = sources
+                .iter()
+                .map(|src| {
+                    let rel = if input_is_dir {
+                        src.strip_prefix(&input_canonical).unwrap_or(src.as_path())
+                    } else {
+                        src.file_name().map(Path::new).unwrap_or(src.as_path())
+                    };
+                    Issue {
+                        source: public_path(rel),
+                        code: code.into(),
+                        message: issue_message(code).into(),
+                        stage: "probe".into(),
+                    }
+                })
+                .collect();
+            return Ok(report);
+        }
+    }
     let mut sources_to_delete = Vec::new();
     for src in sources {
         let rel = if input_is_dir {
@@ -1372,13 +1572,25 @@ pub fn extract(req: &Request) -> Result<Report> {
         } else {
             extract_archive(&src, &dest, req, 0, &mut report)
         };
-        if let Err(error) =
-            operation.with_context(|| format!("extract {} into {}", src.display(), dest.display()))
-        {
+        if let Err(error) = operation {
+            let code = error_code(&error);
             report.failures += 1;
-            if first_failure.is_none() {
-                first_failure = Some(error);
-            }
+            let source = src
+                .strip_prefix(&input_canonical)
+                .ok()
+                .filter(|_| input_is_dir)
+                .map(public_path)
+                .unwrap_or_else(|| {
+                    src.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            report.issues.push(Issue {
+                source,
+                code: code.into(),
+                message: issue_message(code).into(),
+                stage: "extract".into(),
+            });
             continue;
         }
         let unchanged = fs::metadata(&src)
@@ -1392,10 +1604,17 @@ pub fn extract(req: &Request) -> Result<Report> {
             sources_to_delete.push(src);
         }
     }
-    if report.failures > 0 && report.outputs.is_empty() {
-        return Err(first_failure.unwrap_or_else(|| anyhow!("all archives failed")));
-    }
-    let (outcome, message) = if report.failures > 0 {
+    report.error_code = report.issues.first().map(|issue| issue.code.clone());
+    let (outcome, message) = if report.failures > 0 && report.outputs.is_empty() {
+        (
+            "failed",
+            format!(
+                "解压失败：{} 个归档失败，{} 个文件已输出",
+                report.failures,
+                report.outputs.len()
+            ),
+        )
+    } else if report.failures > 0 {
         (
             "partial",
             format!(
@@ -1432,6 +1651,37 @@ pub fn extract(req: &Request) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// Always return a safe, structured failure for extraction requests, including
+/// errors before source discovery. Never expose input paths or raw engine diagnostics.
+pub fn extract(req: &Request) -> Result<Report> {
+    match extract_inner(req) {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            let code = error_code(&error);
+            let source = req
+                .input
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok(Report {
+                engine: "rust-zip".into(),
+                outcome: "failed".into(),
+                message: issue_message(code).into(),
+                failures: 1,
+                source_count: if code == "INPUT_NOT_FOUND" { 0 } else { 1 },
+                error_code: Some(code.into()),
+                issues: vec![Issue {
+                    source,
+                    code: code.into(),
+                    message: issue_message(code).into(),
+                    stage: "prepare".into(),
+                }],
+                ..Default::default()
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1882,6 +2132,135 @@ mod tests {
     }
 
     #[test]
+    fn evidence_classification_rejects_ambiguous_password_and_filename_text() {
+        assert_eq!(
+            seven_zip_error(
+                "Break signaled\nEnter password (will not be echoed):",
+                false
+            ),
+            "PASSWORD_REQUIRED"
+        );
+        assert_eq!(
+            seven_zip_error("Data Error in file.txt\nWrong password?", true),
+            "DECRYPTION_FAILED"
+        );
+        assert_eq!(
+            seven_zip_error(
+                "Headers Error\nCannot open encrypted archive. Wrong password?",
+                true
+            ),
+            "DECRYPTION_FAILED"
+        );
+        assert_eq!(
+            seven_zip_error(
+                "ERROR: Data Error in encrypted file. Wrong password? : picture.png",
+                true
+            ),
+            "DECRYPTION_FAILED"
+        );
+        assert_eq!(seven_zip_error("Wrong password", true), "WRONG_PASSWORD");
+        assert_eq!(
+            seven_zip_error("Error in wrong password.txt\nData Error", true),
+            "ARCHIVE_CORRUPTED"
+        );
+        assert_eq!(
+            seven_zip_error("Unexpected end of archive", true),
+            "ARCHIVE_CORRUPTED"
+        );
+    }
+
+    #[test]
+    fn all_failed_retains_safe_failure_report_and_partial_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        fs::create_dir(&input).unwrap();
+        for name in ["a.zip", "b.zip"] {
+            let mut zip = zip::ZipWriter::new(File::create(input.join(name)).unwrap());
+            zip.start_file("file.txt", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"payload").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut req = request(&input, &output);
+        req.limits.max_entries = 0;
+        let failed = extract(&req).unwrap();
+        assert_eq!(failed.outcome, "failed");
+        assert_eq!(failed.failures, 2);
+        assert!(failed.outputs.is_empty());
+        assert_eq!(failed.issues.len(), 2);
+        assert_eq!(failed.issues[0].source, "a.zip");
+        assert_eq!(failed.error_code.as_deref(), Some("RESOURCE_LIMIT"));
+        assert!(failed.issues.iter().all(|issue| !issue
+            .message
+            .contains(temp.path().to_string_lossy().as_ref())));
+        fs::remove_file(input.join("b.zip")).unwrap();
+        req.limits.max_entries = 1;
+        let recovered = extract(&req).unwrap();
+        assert_eq!(recovered.outcome, "completed");
+    }
+
+    #[test]
+    fn missing_input_has_no_invented_archive_and_safe_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let req = request(&temp.path().join("missing"), &temp.path().join("output"));
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "failed");
+        assert_eq!(report.source_count, 0);
+        assert_eq!(report.error_code.as_deref(), Some("INPUT_NOT_FOUND"));
+        assert!(report.message.contains("输入位置不存在"));
+        assert!(!report.message.contains(temp.path().to_string_lossy().as_ref()));
+    }
+
+    #[test]
+    fn probe_failure_retains_discovered_source_count_and_safe_issue() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        for name in ["a.zip", "b.zip"] {
+            let mut zip = zip::ZipWriter::new(File::create(input.join(name)).unwrap());
+            zip.start_file("file.txt", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"payload").unwrap();
+            zip.finish().unwrap();
+        }
+        let not_directory = temp.path().join("not-a-directory");
+        fs::write(&not_directory, b"preserve").unwrap();
+        let mut req = request(&input, &temp.path().join("result"));
+        req.temp_dir = Some(not_directory.clone());
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "failed");
+        assert_eq!(report.source_count, 2);
+        assert_eq!(report.failures, 2);
+        assert_eq!(report.error_code.as_deref(), Some("OUTPUT_NOT_DIRECTORY"));
+        assert!(report.issues.iter().all(|issue| issue.stage == "probe"
+            && issue.code == "OUTPUT_NOT_DIRECTORY"
+            && issue.message.contains("不是目录")
+            && !issue
+                .message
+                .contains(temp.path().to_string_lossy().as_ref())));
+        assert_eq!(fs::read(not_directory).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn compact_mode_does_not_hide_failed_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("nested.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&source).unwrap());
+        zip.start_file("nested/item.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"payload").unwrap();
+        zip.finish().unwrap();
+        let mut req = request(&source, &temp.path().join("result"));
+        req.compact_dirs = true;
+        req.limits.max_entries = 0;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "failed");
+        assert_eq!(report.error_code.as_deref(), Some("RESOURCE_LIMIT"));
+        assert_eq!(report.failures, 1);
+    }
+
+    #[test]
     fn failed_nested_extraction_does_not_delete_source() {
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("input");
@@ -1908,7 +2287,10 @@ mod tests {
         let mut config = request(&input, &output);
         config.delete_source = true;
         config.limits.max_depth = 1;
-        assert!(extract(&config).is_err());
+        let report = extract(&config).unwrap();
+        assert_eq!(report.outcome, "failed");
+        assert_eq!(report.failures, 1);
+        assert_eq!(report.issues[0].source, "nested.123");
         assert!(archive.is_file());
     }
 }

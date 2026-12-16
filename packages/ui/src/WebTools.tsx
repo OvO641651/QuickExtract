@@ -10,8 +10,9 @@ type Options = { mode: 'smart' | 'flat' | 'empty'; keep_top: boolean; conflict: 
 type Stamp = { size: number; modified: number };
 type JournalItem = { from: string[]; to: string[]; stamp: Stamp; state: 'planned' | 'copied' | 'moved'; target?: Stamp };
 type Journal = { root: FileSystemDirectoryHandle; items: JournalItem[]; created: number; completed?: boolean };
-type Preview = { files: { path: string[]; stamp: Stamp }[]; dirs: string[][]; items: Entry[]; conflicts: number; options: Options; root: FileSystemDirectoryHandle };
+type Preview = { files: { path: string[]; stamp: Stamp }[]; dirs: string[][]; ignored: string[][]; items: Entry[]; conflicts: number; cleanable: number; cleanablePaths: string[][]; options: Options; root: FileSystemDirectoryHandle };
 const terminal = new Set(['completed', 'complete', 'succeeded', 'success', 'failed', 'cancelled', 'canceled']);
+const statusLabels: Record<string, string> = { queued: '等待处理', running: '正在整理', scanning: '正在扫描', extracting: '正在整理', completed: '已完成', complete: '已完成', succeeded: '已完成', success: '已完成', failed: '处理失败', cancelled: '已取消', canceled: '已取消' };
 const journalDb = 'quickextract-web-organizer';
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
 function readable(bytes: number) { return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`; }
@@ -123,16 +124,16 @@ export function WebOutput({ task, overwrite }: { task: TaskSnapshot | null; over
     const controller = new AbortController(); abort.current = controller;
     setBusy(true); setError('');
     const failures: string[] = [], id = task.id;
-    let count = 0;
+    let saved = 0, skipped = 0;
     try {
       const files = await load(id);
       let bytes = 0;
       for (const info of files) {
         if (controller.signal.aborted) throw new DOMException('已停止', 'AbortError');
-        if (finished.has(info.index)) { count++; continue; }
+        if (finished.has(info.index)) { skipped++; continue; }
         const parts = legal(info.path);
         try {
-          if (!overwrite && await exists(root, parts)) { failures.push(`${info.path}：已存在，安全跳过`); continue; }
+          if (!overwrite && await exists(root, parts)) { skipped++; continue; }
           const response = await fetch(`/api/tasks/${encodeURIComponent(id)}/files/${info.index}`, { signal: controller.signal });
           if (!response.ok || !response.body) throw new Error(`下载失败（${response.status}）`);
           // Download into a random private staging name first; incomplete network transfers
@@ -148,7 +149,7 @@ export function WebOutput({ task, overwrite }: { task: TaskSnapshot | null; over
                 if (controller.signal.aborted) throw new DOMException('已停止', 'AbortError');
                 const { done, value } = await reader.read(); if (done) break;
                 await writer.write(value); received += value.byteLength;
-                setProgress(`${count + 1}/${files.length} · ${info.path} · ${readable(bytes + received)} / ${readable(files.reduce((n, f) => n + f.size, 0))}`);
+                setProgress(`${saved + skipped + 1}/${files.length} · ${info.path} · ${readable(bytes + received)} / ${readable(files.reduce((n, f) => n + f.size, 0))}`);
               }
               if (received !== info.size) throw new Error(`文件长度不符（预期 ${info.size}，实际 ${received}）`);
               await writer.close();
@@ -169,7 +170,7 @@ export function WebOutput({ task, overwrite }: { task: TaskSnapshot | null; over
               const target = await parent.getFileHandle(parts[parts.length - 1], { create: true });
               await streamCopy(staged, target, controller.signal);
               if (!(await identical(staged, await target.getFile()))) throw new Error('目标内容校验失败；源文件仍在服务端');
-              bytes += received; count++; setFinished(prev => new Set(prev).add(info.index));
+              bytes += received; saved++; setFinished(prev => new Set(prev).add(info.index));
               if (backup) await parent.removeEntry(backupName).catch(() => undefined);
             } catch (e) {
               if (backup) {
@@ -191,20 +192,20 @@ export function WebOutput({ task, overwrite }: { task: TaskSnapshot | null; over
           }
         } catch (e) { if (controller.signal.aborted) throw e; failures.push(`${info.path}：${errorText(e)}`); }
       }
-      setProgress(`已保存 ${count}/${files.length} 个文件至「${root.name}」${failures.length ? `；${failures.length} 项未完成，可重新点击安全重试` : ''}`);
+      setProgress(`已保存 ${saved} 项 · 已存/跳过 ${skipped} 项 · 失败 ${failures.length} 项（共 ${files.length} 项）至「${root.name}」${failures.length ? '；可重新点击安全重试' : ''}`);
       if (failures.length) setError(failures.join('\n'));
     } catch (e) { setError(errorText(e)); }
     finally { abort.current = null; setBusy(false); }
   }
-  return <section className="card web-tool"><h2>保存到本地文件夹</h2><p className="field-hint">可授权输出目录逐个保存解压文件；原有「下载解压结果」ZIP 按钮仍可使用。浏览器不支持时请下载 ZIP。</p><div className="web-tool-actions"><button className="button secondary small" disabled={busy} onClick={() => void choose()}>{root ? `目标：${root.name}（更换）` : '授权选择输出目录'}</button><button className="button primary small" disabled={!ready || !root || busy} onClick={() => void save()}>{busy ? '保存中…' : finished.size ? '继续 / 重试保存' : '逐个保存文件'}</button>{busy && <button className="button secondary small" onClick={() => abort.current?.abort()}>停止</button>}</div>{manifest.length > 0 && <small>文件清单：{manifest.length} 项 · 已保存 {finished.size} 项{overwrite ? ' · 已授权覆盖同名文件' : ' · 同名文件将跳过'}</small>}{progress && <p role="status">{progress}</p>}{error && <p role="alert" className="warning-note web-error">{error}</p>}</section>;
+  return <section className="card web-tool web-output"><h2>保存到本地文件夹</h2><p className="field-hint">可授权输出目录逐个保存解压文件；原有「下载解压结果」ZIP 按钮仍可使用。浏览器不支持时请下载 ZIP。</p><div className="web-tool-actions"><button className="button secondary small" disabled={busy} onClick={() => void choose()}>{root ? `目标：${root.name}（更换）` : '授权选择输出目录'}</button><button className="button primary small" disabled={!ready || !root || busy} onClick={() => void save()}>{busy ? '保存中…' : finished.size ? '继续 / 重试保存' : '逐个保存文件'}</button>{busy && <button className="button secondary small" onClick={() => abort.current?.abort()}>停止</button>}</div>{manifest.length > 0 && <small>文件清单：{manifest.length} 项 · 已保存 {finished.size} 项{overwrite ? ' · 已授权覆盖同名文件' : ' · 同名文件将跳过'}</small>}{progress && <p role="status">{progress}</p>}{error && <p role="alert" className="warning-note web-error">{error}</p>}</section>;
 }
 
 async function scan(root: FileSystemDirectoryHandle) {
-  const files: { path: string[]; stamp: Stamp }[] = [], dirs: string[][] = [];
+  const files: { path: string[]; stamp: Stamp }[] = [], dirs: string[][] = [], ignored: string[][] = [];
   async function walk(dir: FileSystemDirectoryHandle, parent: string[]) {
     for await (const [name, handle] of children(dir)) {
       // Never descend into hidden, marker or application-owned directories.
-      if (name.startsWith('.') || name === 'node_modules' || name === '解压结果') continue;
+      if (name.startsWith('.') || name === 'node_modules' || name === '解压结果') { ignored.push([...parent, name]); continue; }
       const path = [...parent, name];
       if (files.length + dirs.length >= 100000) throw new Error('目录项目过多，已停止扫描（上限 100000 项）。');
       if (handle.kind === 'directory') { dirs.push(path); await walk(handle as FileSystemDirectoryHandle, path); }
@@ -214,7 +215,7 @@ async function scan(root: FileSystemDirectoryHandle) {
   await walk(root, []);
   files.sort((a, b) => key(a.path).localeCompare(key(b.path)));
   dirs.sort((a, b) => key(a).localeCompare(key(b)));
-  return { files, dirs };
+  return { files, dirs, ignored };
 }
 function plan(root: FileSystemDirectoryHandle, data: Awaited<ReturnType<typeof scan>>, options: Options): Preview {
   const branches = new Map<string, Set<string>>();
@@ -247,7 +248,12 @@ function plan(root: FileSystemDirectoryHandle, data: Awaited<ReturnType<typeof s
     if (status === 'move') occupied.add(key(to));
     items.push({ from, to, status });
   }
-  return { ...data, root, options, items, conflicts };
+  const remaining = items.filter(item => item.status !== 'move').map(item => item.from);
+  const destinations = items.filter(item => item.status === 'move').map(item => item.to);
+  const occupiedDirs = [...remaining, ...destinations, ...data.ignored];
+  const cleanable = data.dirs.filter(dir => !occupiedDirs.some(path => key(path.slice(0, dir.length)) === key(dir)));
+  // A directory containing only directories that also become empty is itself removable.
+  return { ...data, root, options, items, conflicts, cleanable: cleanable.length, cleanablePaths: cleanable };
 }
 async function cleanEmpty(root: FileSystemDirectoryHandle, dirs: string[][]) {
   let removed = 0;
@@ -292,6 +298,8 @@ export function WebOrganizePage({ blocked, onBusyChange }: { blocked: boolean; o
   const [root, setRoot] = useState<FileSystemDirectoryHandle | null>(null);
   const [options, setOptions] = useState<Options>({ mode: 'smart', keep_top: true, conflict: 'skip', clean_empty: false });
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [showConfirmList, setShowConfirmList] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -300,26 +308,35 @@ export function WebOrganizePage({ blocked, onBusyChange }: { blocked: boolean; o
   const input = useRef<HTMLInputElement>(null);
   const lock = blocked || busy;
   useEffect(() => { input.current?.setAttribute('webkitdirectory', ''); }, []);
-  function change<K extends keyof Options>(key: K, value: Options[K]) { setOptions(prev => ({ ...prev, [key]: value })); setPreview(null); }
+  function change<K extends keyof Options>(key: K, value: Options[K]) { setOptions(prev => ({ ...prev, [key]: value })); setPreview(null); setConfirming(false); }
   async function running<T>(work: () => Promise<T>): Promise<T | undefined> {
     setBusy(true); onBusyChange(true); setError(''); setMessage('');
     try { return await work(); } catch (e) { setError(errorText(e)); return undefined; }
     finally { setBusy(false); onBusyChange(false); }
   }
-  async function choose() { if (lock) return; try { setRoot(await picker()); setPreview(null); setError(''); } catch (e) { if (!(e instanceof DOMException && e.name === 'AbortError')) setError(errorText(e)); } }
+  async function choose() { if (lock) return; try { setRoot(await picker()); setPreview(null); setConfirming(false); setError(''); } catch (e) { if (!(e instanceof DOMException && e.name === 'AbortError')) setError(errorText(e)); } }
   async function inspect() {
     if (!root || lock) return;
+    setConfirming(false);
     await running(async () => { const data = await scan(root); setPreview(plan(root, data, options)); });
   }
-  async function execute() {
-    if (!preview || lock) return;
+  async function requestExecute() {
+    if (!root || lock) return;
+    if (!preview) {
+      await running(async () => { const data = await scan(root); setPreview(plan(root, data, options)); setConfirming(true); });
+    } else setConfirming(true);
+  }
+  async function executeConfirmed() {
+    if (!preview || !confirming || lock) return;
     const proposed = preview;
-    if (!window.confirm(`确认在「${proposed.root.name}」执行？移动 ${proposed.items.filter(i => i.status === 'move').length} 项，冲突 ${proposed.conflicts} 项；将逐一复制、校验后才删除源文件。`)) return;
-    setPreview(null);
+    const moves = proposed.items.filter(item => item.status === 'move').length;
+    const removals = proposed.options.clean_empty || proposed.options.mode === 'empty' ? proposed.cleanable : 0;
+    if (!moves && !removals) return;
+    setConfirming(false);
     await running(async () => {
       const current = await scan(proposed.root);
-      if (JSON.stringify(current.files) !== JSON.stringify(proposed.files) || JSON.stringify(current.dirs) !== JSON.stringify(proposed.dirs)) throw new Error('目录自预览以来已变化，请重新预览。');
-      const old = await journalGet();
+      if (JSON.stringify(current.files) !== JSON.stringify(proposed.files) || JSON.stringify(current.dirs) !== JSON.stringify(proposed.dirs) || JSON.stringify(current.ignored) !== JSON.stringify(proposed.ignored)) throw new Error('目录自预览以来已变化，请重新预览。');
+      const old = moves ? await journalGet() : undefined;
       if (old) {
         if (!old.completed) throw new Error('上一次整理未完成，已有可恢复记录；请先尝试恢复，避免覆盖记录。');
         if (!window.confirm('上次整理已完成，但仍保存着撤销记录。继续将用本次整理记录替换上次记录，原文件及整理后的文件均不会因此删除；之后无法撤销上次整理。确认继续？')) return;
@@ -353,6 +370,7 @@ export function WebOrganizePage({ blocked, onBusyChange }: { blocked: boolean; o
           await journalSet(journal);
         }
       }
+      setPreview(null);
       setMessage(`已整理 ${moved} 项 · 清理空目录 ${removed} 个 · 跳过/失败 ${proposed.items.length - moved - proposed.items.filter(i => i.status === 'unchanged').length} 项。${moved ? '恢复记录保存在此浏览器，可尝试恢复上次整理。' : ''}`);
       if (issues.length) setError(issues.join('\n'));
     });
@@ -395,5 +413,7 @@ export function WebOrganizePage({ blocked, onBusyChange }: { blocked: boolean; o
     return () => { disposed = true; clearTimeout(timer); };
   }, [uploadTask?.id, uploadTask?.status]);
   function added(e: ChangeEvent<HTMLInputElement>) { setUploadFiles(Array.from(e.target.files || [])); setUploadTask(null); e.target.value = ''; }
-  return <section className="card utility-card web-tool"><div className="section-heading"><span className="step">01</span><h2>网页目录整理</h2><span className="section-caption">先预览，再执行</span></div><p className="field-hint">本机授权整理不会上传文件。仅在复制、逐字节验证并保存可恢复记录后才移除原件；浏览器关闭后可在同一浏览器尝试恢复。</p><div className="utility-fields"><label>授权目录<button className="button secondary small" disabled={lock} onClick={() => void choose()}>{root ? `已选「${root.name}」 · 更换` : '授权选择本机目录'}</button></label><label>模式<select disabled={lock} value={options.mode} onChange={e => change('mode', e.target.value as Options['mode'])}><option value="smart">智能整理（精简无分支目录）</option><option value="flat">全部提升到根目录</option><option value="empty">仅清理空目录</option></select></label><label className="checkbox-row"><input type="checkbox" checked={options.keep_top} disabled={lock || options.mode !== 'smart'} onChange={e => change('keep_top', e.target.checked)} /><span>保留顶层目录</span></label><label>同名冲突<select disabled={lock} value={options.conflict} onChange={e => change('conflict', e.target.value as Options['conflict'])}><option value="skip">跳过（不覆盖）</option><option value="rename">重命名</option></select></label><label className="checkbox-row"><input type="checkbox" checked={options.clean_empty || options.mode === 'empty'} disabled={lock || options.mode === 'empty'} onChange={e => change('clean_empty', e.target.checked)} /><span>清理空目录（只删确认空的目录）</span></label></div><div className="utility-actions"><button className="button primary small" disabled={!root || lock} onClick={() => void inspect()}>预览整理方案</button><button className="button secondary small" disabled={lock} onClick={() => void recover()}>恢复上次整理</button></div>{preview && <div className="utility-result"><h3>预览清单</h3><p>扫描 {preview.files.length} 文件 · 待移动 {preview.items.filter(i => i.status === 'move').length} · 冲突 {preview.conflicts} · 目录 {preview.dirs.length}</p><div className="log-lines">{preview.items.slice(0, 200).map((item, i) => <div key={i}>{item.from.join('/')} → {item.to.join('/')} · {item.status}</div>)}{preview.items.length > 200 && <div>仅显示前 200 项，共 {preview.items.length} 项。</div>}</div><button className="button primary small" disabled={lock} onClick={() => void execute()}>确认执行</button></div>}<div className="utility-result"><h3>上传整理并下载 ZIP（兼容模式）</h3><p className="field-hint">不支持本地目录授权时，可选择文件夹上传到当前连接的服务；服务端按同一规则整理输出。</p><input ref={input} type="file" multiple onChange={added} disabled={lock} aria-label="上传整理文件夹" /><div className="web-tool-actions"><button className="button secondary small" disabled={lock} onClick={() => input.current?.click()}>选择待上传的文件夹</button><button className="button primary small" disabled={lock || !uploadFiles.length} onClick={() => void upload()}>上传并整理（{uploadFiles.length} 文件）</button></div>{uploadTask && <p role="status">服务器任务 {uploadTask.id} · {uploadTask.status} {uploadTask.message || uploadTask.error || ''}{terminal.has(uploadTask.status) && <a className="button secondary small" href={`/api/tasks/${encodeURIComponent(uploadTask.id)}/result`} download>下载整理结果 ZIP</a>}</p>}</div>{busy && <p role="status">正在处理，请勿关闭页面或同时发起其他任务…</p>}{message && <p role="status">{message}</p>}{error && <p role="alert" className="warning-note web-error">{error}</p>}</section>;
+  return <section className="card utility-card web-tool"><div className="section-heading"><span className="step">01</span><h2>网页目录整理</h2><span className="section-caption">先预览，再执行</span></div><p className="field-hint">本机授权整理不会上传文件。仅在复制、逐字节验证并保存可恢复记录后才移除原件；浏览器关闭后可在同一浏览器尝试恢复。</p><div className="utility-fields"><label>授权目录<button className="button secondary small" disabled={lock} onClick={() => void choose()}>{root ? `已选「${root.name}」 · 更换` : '授权选择本机目录'}</button></label><label>模式<select disabled={lock} value={options.mode} onChange={e => change('mode', e.target.value as Options['mode'])}><option value="smart">智能整理（精简无分支目录）</option><option value="flat">全部提升到根目录</option><option value="empty">仅清理空目录</option></select></label><label className="checkbox-row"><input type="checkbox" checked={options.keep_top} disabled={lock || options.mode !== 'smart'} onChange={e => change('keep_top', e.target.checked)} /><span>保留顶层目录</span></label><label>同名冲突<select disabled={lock} value={options.conflict} onChange={e => change('conflict', e.target.value as Options['conflict'])}><option value="skip">跳过（不覆盖）</option><option value="rename">重命名</option></select></label><label className="checkbox-row"><input type="checkbox" checked={options.clean_empty || options.mode === 'empty'} disabled={lock || options.mode === 'empty'} onChange={e => change('clean_empty', e.target.checked)} /><span>清理空目录（只删确认空的目录）</span></label></div><div className="utility-actions">
+<button className="button primary small" disabled={!root || lock} onClick={() => void inspect()}>预览整理方案</button><button className="button secondary small" disabled={!root || lock || !!preview && !preview.items.some(item => item.status === 'move') && (!(preview.options.clean_empty || preview.options.mode === 'empty') || preview.cleanable === 0)} onClick={() => void requestExecute()}>确认执行</button><button className="button secondary small" disabled={lock} onClick={() => void recover()}>恢复上次整理</button></div>{confirming && preview && <div className="web-confirm" role="dialog" aria-label="最终确认"><h3>最终确认：{preview.root.name}</h3><p>待移动 {preview.items.filter(item => item.status === 'move').length} 项 · 冲突 {preview.conflicts} 项 · 可清空目录 {preview.options.clean_empty || preview.options.mode === 'empty' ? preview.cleanable : 0} 个。仅在确认后逐一复制、校验并移除源文件。</p><button className="button secondary small" onClick={() => setShowConfirmList(value => !value)}>{showConfirmList ? '收起清单' : '查看清单'}</button>{showConfirmList && <div className="log-lines">{preview.items.map((item, i) => <div key={i}>{item.from.join('/')} → {item.to.join('/')}（{item.status === 'move' ? '待移动' : item.status === 'conflict' ? '冲突跳过' : '保持不变'}）</div>)}{preview.options.clean_empty || preview.options.mode === 'empty' ? <><div>预计清理空目录：{preview.cleanable} 个</div>{preview.cleanablePaths.map((parts, i) => <div key={`empty-${i}`}>待删除空目录：{parts.join('/')}</div>)}</> : null}</div>}<div className="utility-actions"><button className="button primary small" disabled={lock || !preview.items.some(item => item.status === 'move') && (!(preview.options.clean_empty || preview.options.mode === 'empty') || preview.cleanable === 0)} onClick={() => void executeConfirmed()}>执行已确认操作</button><button className="button secondary small" onClick={() => setConfirming(false)}>取消</button></div></div>}{preview && <div className="utility-result"><h3>预览清单</h3><p>扫描 {preview.files.length} 文件 · 待移动 {preview.items.filter(i => i.status === 'move').length} · 冲突 {preview.conflicts} · 可清理空目录 {preview.cleanable} · 目录 {preview.dirs.length}</p>
+<div className="log-lines">{preview.items.slice(0, 200).map((item, i) => <div key={i}>{item.from.join('/')} → {item.to.join('/')} · {item.status}</div>)}{preview.items.length > 200 && <div>仅显示前 200 项，共 {preview.items.length} 项。</div>}</div></div>}<div className="utility-result"><h3>上传整理并下载 ZIP（兼容模式）</h3><p className="field-hint">不支持本地目录授权时，可选择文件夹上传到当前连接的服务；服务端按同一规则整理输出。</p><input ref={input} type="file" multiple onChange={added} disabled={lock} aria-label="上传整理文件夹" className="web-folder-input" tabIndex={-1} /><div className="web-tool-actions"><button className="button secondary small" disabled={lock} onClick={() => input.current?.click()}>选择待上传的文件夹</button><button className="button primary small" disabled={lock || !uploadFiles.length} onClick={() => void upload()}>上传并整理（{uploadFiles.length} 文件）</button></div>{uploadTask && <p role="status">服务器任务 {uploadTask.id} · {statusLabels[uploadTask.status] || '处理中'} {uploadTask.message || uploadTask.error || ''}{terminal.has(uploadTask.status) && <a className="button secondary small" href={`/api/tasks/${encodeURIComponent(uploadTask.id)}/result`} download>下载整理结果 ZIP</a>}</p>}</div>{busy && <p role="status">正在处理，请勿关闭页面或同时发起其他任务…</p>}{message && <p role="status">{message}</p>}{error && <p role="alert" className="warning-note web-error">{error}</p>}</section>;
 }

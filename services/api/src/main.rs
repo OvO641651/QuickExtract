@@ -41,6 +41,7 @@ struct Task {
     id: String,
     status: Status,
     error: Option<String>,
+    error_code: Option<String>,
     report: Option<Value>,
     #[serde(skip)]
     directory: PathBuf,
@@ -129,6 +130,136 @@ async fn same_origin(headers: HeaderMap, req: axum::http::Request<Body>, next: N
         }
     }
     next.run(req).await
+}
+fn safe_issue_code(code: &str) -> bool {
+    matches!(
+        code,
+        "PASSWORD_REQUIRED"
+            | "WRONG_PASSWORD"
+            | "DECRYPTION_FAILED"
+            | "NESTED_PASSWORD_ERROR"
+            | "ARCHIVE_CORRUPTED"
+            | "UNSUPPORTED_FORMAT"
+            | "ACCESS_DENIED"
+            | "INPUT_NOT_FOUND"
+            | "OUTPUT_NOT_DIRECTORY"
+            | "LOW_INTEGRITY"
+            | "DISK_FULL"
+            | "PATH_TOO_LONG"
+            | "FILE_IN_USE"
+            | "ENGINE_MISSING"
+            | "RESOURCE_LIMIT"
+            | "UNKNOWN_ERROR"
+    )
+}
+fn safe_issue_message(code: &str) -> &'static str {
+    match code {
+        "PASSWORD_REQUIRED" => "归档需要密码",
+        "WRONG_PASSWORD" => "密码错误",
+        "DECRYPTION_FAILED" => "加密内容解密失败，请检查密码大小写及空格；也可能是文件损坏",
+        "NESTED_PASSWORD_ERROR" => "嵌套归档需要不同密码或无法解密",
+        "ARCHIVE_CORRUPTED" => "归档文件损坏或不完整",
+        "UNSUPPORTED_FORMAT" => "不支持的归档格式",
+        "ACCESS_DENIED" => "无权访问文件或目录",
+        "INPUT_NOT_FOUND" => "输入位置不存在，请检查路径或磁盘连接",
+        "OUTPUT_NOT_DIRECTORY" => "输出或临时位置不是目录，请重新选择目录",
+        "LOW_INTEGRITY" => "进程处于低完整性级别，请选择独立的可写输出目录",
+        "DISK_FULL" => "磁盘可用空间不足",
+        "PATH_TOO_LONG" => "文件路径过长",
+        "FILE_IN_USE" => "文件正在被使用",
+        "ENGINE_MISSING" => "解压引擎不可用",
+        "RESOURCE_LIMIT" => "超过解压资源限制",
+        _ => "解压失败，请检查文件和选项",
+    }
+}
+fn sanitize_report(raw: &Value) -> Value {
+    let number = |key: &str| raw.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let outcome = match raw.get("outcome").and_then(Value::as_str).unwrap_or("") {
+        "failed" => "failed",
+        "partial" => "partial",
+        "completed" => "completed",
+        "filtered" => "filtered",
+        "skipped" => "skipped",
+        "no_archives" => "no_archives",
+        _ => "failed",
+    };
+    let issues: Vec<Value> = raw
+        .get("issues")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| {
+            let source = issue.get("source")?.as_str()?.replace('\\', "/");
+            let code = issue.get("code")?.as_str()?;
+            if source.starts_with('/')
+                || source
+                    .split('/')
+                    .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+                || !valid_rel(&source)
+                || !safe_issue_code(code)
+            {
+                return None;
+            }
+            let stage = match issue.get("stage").and_then(Value::as_str) {
+                Some("probe") => "probe",
+                Some("prepare") => "prepare",
+                _ => "extract",
+            };
+            let message = if stage == "probe" && code == "ACCESS_DENIED" {
+                "输出位置无法写入，请选择独立的可写输出目录"
+            } else {
+                safe_issue_message(code)
+            };
+            Some(json!({"source":source,"code":code,"message":message,"stage":stage}))
+        })
+        .collect();
+    let code = issues
+        .first()
+        .and_then(|item| item.get("code"))
+        .and_then(Value::as_str);
+    let failures = number("failures");
+    let message = if code == Some("INPUT_NOT_FOUND") {
+        safe_issue_message("INPUT_NOT_FOUND").to_string()
+    } else if code == Some("LOW_INTEGRITY") {
+        safe_issue_message("LOW_INTEGRITY").to_string()
+    } else if code == Some("ACCESS_DENIED")
+        && issues
+            .first()
+            .and_then(|issue| issue.get("stage"))
+            .and_then(Value::as_str)
+            == Some("probe")
+    {
+        "输出位置无法写入，请选择独立的可写输出目录".to_string()
+    } else if failures > 0 {
+        format!(
+            "{}：{} 个归档失败，{} 个文件已输出",
+            if outcome == "failed" {
+                "解压失败"
+            } else {
+                "部分完成"
+            },
+            failures,
+            number("entries")
+        )
+    } else {
+        match outcome {
+            "completed" => "解压完成",
+            "skipped" => "文件已存在，没有新文件",
+            "filtered" => "没有符合条件的文件",
+            "no_archives" => "没有可解压的归档",
+            _ => "解压失败",
+        }
+        .to_string()
+    };
+    let engine = match raw.get("engine").and_then(Value::as_str) {
+        Some("rust-zip+7zip") => "rust-zip+7zip",
+        _ => "rust-zip",
+    };
+    json!({"engine":engine,"entries":number("entries"),"bytes":number("bytes"),"archive_count":number("archive_count"),
+        "source_count":number("source_count"),"skipped":number("skipped"),"threshold_skipped":number("threshold_skipped"),
+        "filtered":number("filtered"),"failures":failures,"error_code":code,"issues":issues,
+        "result_root":".","outcome":outcome,"message":message,"outputs":[],
+        "password_verified":raw.get("password_verified").and_then(Value::as_bool).unwrap_or(false)})
 }
 fn valid_rel(s: &str) -> bool {
     let p = PathBuf::from(s);
@@ -278,6 +409,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 id: id.clone(),
                 status: Status::Running,
                 error: None,
+                error_code: None,
                 report: None,
                 directory: dir.clone(),
             },
@@ -312,7 +444,8 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         }
                         _ => {
                             task.status = Status::Failed;
-                            task.error = Some("cannot organize uploaded files".into());
+                            task.error = Some("整理文件失败".into());
+                            task.error_code = Some("UNKNOWN_ERROR".into());
                         }
                     }
                 }
@@ -370,6 +503,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 id: id.clone(),
                 status: Status::Running,
                 error: None,
+                error_code: None,
                 report: None,
                 directory: dir.clone(),
             },
@@ -388,7 +522,8 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         let mut child = child;
         let result = tokio::select! {_ = cancel_rx=>{let _=child.start_kill();let _=child.wait().await;Err("cancelled".to_string())},res=tokio::time::timeout(Duration::from_secs(3600),async{let mut reader=BufReader::new(child.stdout.take().unwrap());let mut last=String::new();loop{let mut line=String::new();let n=reader.read_line(&mut line).await?;if n==0{break}if !line.trim().is_empty(){last=line}}let status=child.wait().await?;Ok::<_,std::io::Error>((status,last))})=>match res{Ok(v)=>v.map_err(|e|e.to_string()),Err(_)=>{let _=child.start_kill();Err("worker timed out".into())}}};
         b.children.lock().unwrap().remove(&tid);
-        let (mut status, mut report, mut error) = (Status::Failed, None, None);
+        let (mut status, mut report, mut error, mut error_code) =
+            (Status::Failed, None, None, None);
         match result {
             Ok((s, line)) => {
                 let parsed = serde_json::from_str::<Value>(&line).ok();
@@ -397,55 +532,65 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         .as_ref()
                         .and_then(|x| x.get("ok"))
                         .and_then(Value::as_bool)
-                        == Some(true)
+                        .is_some()
                 {
-                    let mut worker_report = parsed
-                        .as_ref()
-                        .and_then(|x| x.get("report").cloned())
-                        .or_else(|| parsed.clone());
-                    // Worker reports contain internal absolute paths: never echo them to HTTP clients.
-                    if let Some(Value::Object(ref mut obj)) = worker_report {
-                        obj.insert("result_root".into(), json!("."));
-                        obj.remove("outputs");
-                    }
-                    let outputs = parsed
-                        .as_ref()
-                        .and_then(|x| x.get("outputs"))
-                        .and_then(Value::as_array)
-                        .map_or(0, Vec::len);
-                    if outputs == 0 {
-                        status = Status::Succeeded;
-                        if let Some(Value::Object(ref mut obj)) = worker_report {
-                            obj.insert("outputs".into(), json!([]));
-                        }
-                        report = worker_report;
+                    let worker = parsed.as_ref().unwrap();
+                    let mut worker_report = worker
+                        .get("report")
+                        .cloned()
+                        .unwrap_or_else(|| worker.clone());
+                    // Reconstruct a strict allowlist: never forward raw engine strings or absolute paths.
+                    worker_report = sanitize_report(&worker_report);
+                    let failed = worker.get("ok").and_then(Value::as_bool) == Some(false);
+                    error_code = worker_report
+                        .get("error_code")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if failed {
+                        error = worker_report
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        report = Some(worker_report);
                     } else {
-                        let out = task_dir.join("o");
-                        let zip = task_dir.join("result.zip");
-                        let packed = tokio::task::spawn_blocking(move || {
-                            if !pack_result(&out, &zip) {
-                                return Err("failed to create result ZIP");
-                            }
-                            zip_entries(&zip).map(|entries| {
-                                entries
-                                    .into_iter()
-                                    .map(|(entry, _)| entry.path)
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .await;
-                        if let Ok(Ok(files)) = packed {
+                        let outputs = worker
+                            .get("outputs")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len);
+                        if outputs == 0 {
                             status = Status::Succeeded;
-                            if let Some(Value::Object(ref mut obj)) = worker_report {
-                                obj.insert("outputs".into(), json!(files));
-                            }
-                            report = worker_report;
+                            report = Some(worker_report);
                         } else {
-                            error = Some("failed to prepare result ZIP".into())
+                            let out = task_dir.join("o");
+                            let zip = task_dir.join("result.zip");
+                            let packed = tokio::task::spawn_blocking(move || {
+                                if !pack_result(&out, &zip) {
+                                    return Err("failed to create result ZIP");
+                                }
+                                zip_entries(&zip).map(|entries| {
+                                    entries
+                                        .into_iter()
+                                        .map(|(entry, _)| entry.path)
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .await;
+                            if let Ok(Ok(files)) = packed {
+                                status = Status::Succeeded;
+                                if let Value::Object(ref mut obj) = worker_report {
+                                    obj.insert("outputs".into(), json!(files));
+                                }
+                                report = Some(worker_report);
+                            } else {
+                                error = Some("生成下载文件失败".into());
+                                error_code = Some("UNKNOWN_ERROR".into());
+                                report = Some(worker_report);
+                            }
                         }
                     }
                 } else {
-                    error = Some("extraction failed; check archive and options".into())
+                    error = Some("解压失败，请检查文件和选项".into());
+                    error_code = Some("UNKNOWN_ERROR".into());
                 }
             }
             Err(e) => {
@@ -470,6 +615,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
             t.status = status;
             t.report = report;
             t.error = error;
+            t.error_code = error_code;
         }
     });
     (
@@ -834,6 +980,27 @@ fn open_in_browser(target: &str) {
 
 #[cfg(not(windows))]
 fn open_in_browser(_target: &str) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn report_allowlist_strips_server_paths_secrets_and_invalid_issue_sources() {
+        let raw = json!({"entries":1,"outputs":["C:/private/output.txt"],"result_root":"C:/private", "engine":"secret", "password":"secret-password", "outcome":"partial", "failures":2,
+            "issues":[{"source":"archive.zip","code":"DECRYPTION_FAILED","message":"secret-password C:/private","stage":"C:/private"},
+                {"source":"../escape","code":"WRONG_PASSWORD","message":"secret-password"}], "error_code":"UNSAFE"});
+        let safe = sanitize_report(&raw).to_string();
+        assert!(!safe.contains("private"));
+        assert!(!safe.contains("secret"));
+        assert!(!safe.contains("escape"));
+        assert!(!safe.contains("UNSAFE"));
+        let safe: Value = serde_json::from_str(&safe).unwrap();
+        assert_eq!(safe["error_code"], "DECRYPTION_FAILED");
+        assert_eq!(safe["failures"], 2);
+        assert_eq!(safe["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(safe["issues"][0]["stage"], "extract");
+    }
+}
 
 #[tokio::main]
 async fn main() {

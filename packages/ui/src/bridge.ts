@@ -9,9 +9,15 @@ export interface TaskConfig {
   nested_min_bytes: number; compact_dirs: boolean;
   temp_mode: 'auto' | 'app' | 'output' | 'custom'; temp_dir: string;
 }
+export interface TaskIssue { source?: string; code?: string; message?: string; stage?: string }
+export interface TaskReport extends Record<string, unknown> {
+  error_code?: string; issues?: TaskIssue[]; message?: string;
+  failures?: number | string[] | TaskIssue[];
+  outcome?: string; files_written?: number; outputs?: unknown[];
+}
 export interface TaskSnapshot {
   id: string; status: string; progress?: number; message?: string;
-  current_file?: string; error?: string; report?: Record<string, unknown>;
+  current_file?: string; error?: string; report?: TaskReport;
   logs?: (string | { message: string; level?: string })[];
   outcome?: 'completed' | 'partial' | 'no_archives' | 'filtered' | 'skipped';
   [key: string]: unknown;
