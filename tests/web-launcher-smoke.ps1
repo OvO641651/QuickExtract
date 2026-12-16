@@ -1,13 +1,14 @@
-# Run after building Start-Web.exe, quickextract-api.exe, quickextract-worker.exe and web/index.html.
-# Uses only isolated smoke files inside the local runtime folder; never touches user data.
+# Run after building QuickExtract-Web.exe, runtime/web/quickextract-api.exe,
+# runtime/web/quickextract-worker.exe and runtime/web/web/index.html.
+# Requires an isolated unpacked copy: the launcher writes data and .work under its install root.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$runtime = if (Test-Path -LiteralPath (Join-Path $root 'release\Web\quickextract-api.exe')) { Join-Path $root 'release\Web' } else { $root }
-$launcher = if (Test-Path -LiteralPath (Join-Path $runtime 'Start-Web.exe')) { Join-Path $runtime 'Start-Web.exe' } else { Join-Path $root 'Start-Web.exe' }
+$runtime = if (Test-Path -LiteralPath (Join-Path $root 'runtime\web\quickextract-api.exe')) { Join-Path $root 'runtime\web' } elseif (Test-Path -LiteralPath (Join-Path $root 'release\Web\quickextract-api.exe')) { Join-Path $root 'release\Web' } else { $root }
+$launcher = if (Test-Path -LiteralPath (Join-Path $root 'QuickExtract-Web.exe')) { Join-Path $root 'QuickExtract-Web.exe' } else { Join-Path $runtime 'Start-Web.exe' }
 foreach ($path in @($launcher, (Join-Path $runtime 'quickextract-api.exe'), (Join-Path $runtime 'quickextract-worker.exe'), (Join-Path $runtime 'web\index.html'))) {
     if (-not (Test-Path -LiteralPath $path)) { throw "Missing smoke prerequisite: $path" }
 }
-$smoke = Join-Path $runtime ('.quickextract-runtime\smoke-' + [guid]::NewGuid().ToString('N'))
+$smoke = Join-Path $root ('.work\smoke-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $smoke -Force | Out-Null
 $stateFile = Join-Path $smoke 'state.json'
 $stopFile = Join-Path $smoke 'stop'
@@ -40,7 +41,7 @@ try {
     if (-not $state) { throw 'Launcher did not report readiness; inspect instance service.log.' }
     if ($state.url -eq 'http://127.0.0.1:18787') { throw 'Port collision did not select a free port' }
     $health = Invoke-RestMethod -Uri ($state.url + '/api/health') -TimeoutSec 8
-    if ($health.service -ne 'quickextract' -or $health.status -ne 'ready' -or -not $health.worker_ready -or $health.version -ne '0.6.1') { throw 'Health did not confirm this ready service' }
+    if ($health.service -ne 'quickextract' -or $health.status -ne 'ready' -or -not $health.worker_ready -or $health.version -ne '0.6.2') { throw 'Health did not confirm this ready service' }
     $second = [System.Diagnostics.Process]::Start($psi)
     if (-not $second.WaitForExit(8000)) { throw 'Second invocation did not reuse first tray instance' }
     $again = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json

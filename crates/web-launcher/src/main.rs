@@ -86,13 +86,37 @@ fn hash_directory(path: &Path) -> u64 {
         })
 }
 fn api_path(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    for runtime in [dir.to_path_buf(), dir.join("release").join("Web")] {
+    for runtime in [
+        dir.join("runtime").join("web"),
+        dir.to_path_buf(),
+        dir.join("release").join("Web"),
+    ] {
         let api = runtime.join("quickextract-api.exe");
         if api.is_file() {
             return Some((runtime, api));
         }
     }
     None
+}
+fn install_root_for_api(runtime: &Path) -> PathBuf {
+    let parent = runtime.parent();
+    if runtime.file_name().is_some_and(|name| name == "web")
+        && parent.is_some_and(|p| p.file_name().is_some_and(|name| name == "runtime"))
+    {
+        return parent
+            .and_then(Path::parent)
+            .unwrap_or(runtime)
+            .to_path_buf();
+    }
+    if runtime.file_name().is_some_and(|name| name == "Web")
+        && parent.is_some_and(|p| p.file_name().is_some_and(|name| name == "release"))
+    {
+        return parent
+            .and_then(Path::parent)
+            .unwrap_or(runtime)
+            .to_path_buf();
+    }
+    runtime.to_path_buf()
 }
 fn open(target: &str) {
     if std::env::var_os("QUICKEXTRACT_NO_BROWSER").is_some() {
@@ -173,14 +197,18 @@ fn start_service(state: &mut State) -> Result<(), String> {
     if !web.join("index.html").is_file() || !worker.is_file() {
         return Err("网页资源或解压 Worker 不完整，请重新构建发布目录。".into());
     }
-    // Keep every per-instance worker path short; retain the old release layout lookup.
-    let runtime_data = runtime.join(".qe");
+    // Logs and readiness are persistent metadata; scratch is disposable and isolated.
+    let install_root = install_root_for_api(&runtime);
+    let runtime_data = install_root.join("data").join("web-instances");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let instance = runtime_data.join(format!("{:x}-{:x}", std::process::id(), stamp));
+    let instance_id = format!("{:x}-{:x}", std::process::id(), stamp);
+    let instance = runtime_data.join(&instance_id);
+    let scratch = install_root.join(".work").join("web").join(&instance_id);
     fs::create_dir_all(&instance).map_err(|e| format!("无法创建实例目录：{e}"))?;
+    fs::create_dir_all(&scratch).map_err(|e| format!("无法创建临时目录：{e}"))?;
     let log = instance.join("service.log");
     let log_out = File::create(&log).map_err(|e| format!("无法创建日志：{e}"))?;
     let log_err = log_out
@@ -195,7 +223,7 @@ fn start_service(state: &mut State) -> Result<(), String> {
         .env("QUICKEXTRACT_PORT", "18787")
         .env("QUICKEXTRACT_WEB_DIST", web)
         .env("QUICKEXTRACT_WORKER", worker)
-        .env("QUICKEXTRACT_SCRATCH", instance.join("s"))
+        .env("QUICKEXTRACT_SCRATCH", scratch)
         .env("QUICKEXTRACT_NO_BROWSER", "1")
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));
@@ -508,6 +536,27 @@ fn open_current() {
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_d_drive_root_and_legacy_layouts() {
+        assert_eq!(
+            install_root_for_api(Path::new(r"D:\QuickExtract\runtime\web")),
+            PathBuf::from(r"D:\QuickExtract")
+        );
+        assert_eq!(
+            install_root_for_api(Path::new(r"D:\QuickExtract\release\Web")),
+            PathBuf::from(r"D:\QuickExtract")
+        );
+        assert_eq!(
+            install_root_for_api(Path::new(r"D:\QuickExtract")),
+            PathBuf::from(r"D:\QuickExtract")
+        );
+    }
+}
+
 fn main() {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,

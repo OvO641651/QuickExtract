@@ -13,8 +13,14 @@
 /output/
 /docs/
 /.quickextract-data/
+/data/
+/QuickExtract.exe
+/QuickExtract-Web.exe
 /Start-Desktop.exe
 /Start-Web.exe
+/Start-Desktop.bat
+/Start-Web.bat
+/打开网页.cmd
 *.log
 **/__pycache__/
 /.dsh-meow/

@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.6.2 — 2026-12-17
+
+- 便携包改为部署根入口 `QuickExtract.exe` 与 `QuickExtract-Web.exe`，对应组件归入 `runtime/desktop/` 和 `runtime/web/`；网页静态文件位于 `runtime/web/web/`，两端各自附带 7-Zip 引擎。
+- 0.6.2 ZIP 放在部署根目录 `packages/QuickExtract-0.6.2.zip`；源码保留在 `workspace/`，工作区开发入口移到 `scripts/dev/Start-Desktop.bat` 和 `scripts/dev/Start-Web.bat`，运行数据保存在部署根目录 `data/`，临时构建目录 `.work/` 不随包发布。
+- 工作区 `scripts/Publish-Local.ps1` 默认指向工作区父目录；新增 `tests/portable-layout.ps1`，在工作区的含空格临时路径隔离验收 ZIP 清单、根入口、Web 服务版本与进程退出，不触碰真实运行数据。
+
 ## 0.6.1 — 2026-12-17
 
 - 桌面工作进程结果向任务快照扁平传递 `error_code`、`message`、`issues`、`failures`；失败不再强制显示 100%，保留完整报告统计。低完整性写入失败单独提供固定目录部署建议，不修改权限或系统安全策略。

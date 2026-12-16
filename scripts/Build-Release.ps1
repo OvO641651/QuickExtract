@@ -10,7 +10,7 @@ try {
             Copy-Item -LiteralPath $source -Destination $destination -Force -ErrorAction Stop
         }
         catch {
-            Write-Warning "Could not update $destination because it is in use. Close the running app and rebuild to refresh that file."
+            throw "Could not update $destination. Close the running app and rebuild to refresh that file. $($_.Exception.Message)"
         }
     }
     if (-not (Test-Path -LiteralPath 'node_modules/.bin/vite.cmd')) {
@@ -31,19 +31,11 @@ try {
     Assert-Success 'Build local web service'
     cargo build --release --locked -p quickextract-launcher
     Assert-Success 'Build web launcher'
-    Copy-Executable 'target/release/quickextract-desktop.exe' 'Start-Desktop.exe'
-    Copy-Executable 'target/release/quickextract-launcher.exe' 'Start-Web.exe'
-
     $releaseRoot = Join-Path $projectRoot 'release'
     $desktopDirectory = Join-Path $releaseRoot 'QuickExtract'
     $webDirectory = Join-Path $releaseRoot 'Web'
     $webAssets = Join-Path $webDirectory 'web'
     New-Item -ItemType Directory -Path $desktopDirectory -Force | Out-Null
-    $runtimeProfile = Join-Path $desktopDirectory 'runtime'
-    if (Test-Path -LiteralPath $runtimeProfile) {
-        try { Remove-Item -LiteralPath $runtimeProfile -Recurse -Force -ErrorAction Stop }
-        catch { Write-Warning 'Desktop app is running; runtime profile was left in place.' }
-    }
     if (Test-Path -LiteralPath $webAssets) { Remove-Item -LiteralPath $webAssets -Recurse -Force }
     New-Item -ItemType Directory -Path $webAssets -Force | Out-Null
     Copy-Executable 'target/release/quickextract-desktop.exe' (Join-Path $desktopDirectory 'QuickExtract.exe')

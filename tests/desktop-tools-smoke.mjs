@@ -1,5 +1,5 @@
 // End-to-end desktop-only smoke test. Run after packaging the release binaries.
-// This script copies only the executables into an isolated release-shaped directory:
+// This script copies only executables into an isolated portable install:
 // vault, organize journal and WebView runtime can never land in the real release tree.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -9,17 +9,17 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const sourceApp = resolve(process.argv[2] || 'release/QuickExtract/QuickExtract.exe');
-const sourceWorker = join(resolve(sourceApp, '..'), 'quickextract-worker.exe');
+const sourceApp = resolve(process.argv[2] || 'QuickExtract.exe');
+const sourceWorker = join(resolve(sourceApp, '..'), 'runtime', 'desktop', 'quickextract-worker.exe');
 const tempRoot = resolve('.build-tools/temp');
 await mkdir(tempRoot, { recursive: true });
 const scratch = await mkdtemp(join(tempRoot, 'desktop-tools-'));
-const packageDir = join(scratch, 'release', 'QuickExtract');
+const packageDir = join(scratch, 'runtime', 'desktop');
 const input = join(scratch, 'fixture', 'input');
 const target = join(input, 'A', 'B', 'C', '1.jpg');
 const raised = join(input, 'A', '1.jpg');
-const vaultFile = join(scratch, '.quickextract-data', 'passwords.dat');
-const journalFile = join(scratch, '.quickextract-data', 'organize-recovery.json');
+const vaultFile = join(scratch, 'data', 'passwords.dat');
+const journalFile = join(scratch, 'data', 'organize-recovery.json');
 const secret = randomBytes(24).toString('base64url');
 const label = `smoke-${randomBytes(6).toString('hex')}`;
 let app, socket, vaultSocket, port;
@@ -43,13 +43,13 @@ async function until(fn, timeout = 25_000) {
 async function exists(file) { return stat(file).then(() => true, () => false); }
 try {
   await mkdir(packageDir, { recursive: true });
-  await cp(sourceApp, join(packageDir, 'QuickExtract.exe'));
+  await cp(sourceApp, join(scratch, 'QuickExtract.exe'));
   await cp(sourceWorker, join(packageDir, 'quickextract-worker.exe'));
   await mkdir(join(input, 'A', 'B', 'C'), { recursive: true });
   await writeFile(target, 'isolated smoke fixture');
   port = await freePort();
-  app = spawn(join(packageDir, 'QuickExtract.exe'), [], {
-    cwd: packageDir,
+  app = spawn(join(scratch, 'QuickExtract.exe'), [], {
+    cwd: scratch,
     stdio: 'ignore',
     env: {
       ...process.env,

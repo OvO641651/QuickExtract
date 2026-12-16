@@ -60,7 +60,16 @@ static PLAN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn project_root_for_worker(directory: &Path) -> PathBuf {
     let parent = directory.parent();
-    // Portable builds put the worker in <root>/release/QuickExtract.
+    // Portable 0.6.2 builds place binaries in <root>/runtime/desktop.
+    if directory.file_name().is_some_and(|name| name == "desktop")
+        && parent.is_some_and(|p| p.file_name().is_some_and(|name| name == "runtime"))
+    {
+        return parent
+            .and_then(Path::parent)
+            .unwrap_or(directory)
+            .to_path_buf();
+    }
+    // Older portable builds put the worker in <root>/release/QuickExtract.
     if directory
         .file_name()
         .is_some_and(|name| name == "QuickExtract")
@@ -89,7 +98,7 @@ fn project_directory() -> Result<PathBuf, String> {
     Ok(project_root_for_worker(&app_directory()?))
 }
 fn data_directory() -> Result<PathBuf, String> {
-    Ok(project_directory()?.join(".quickextract-data"))
+    Ok(project_directory()?.join("data"))
 }
 fn recovery_log() -> Result<PathBuf, String> {
     Ok(data_directory()?.join("organize-recovery.json"))
@@ -101,6 +110,10 @@ fn app_directory() -> Result<PathBuf, String> {
         .parent()
         .ok_or_else(|| "无法定位程序目录".to_string())?
         .to_path_buf();
+    let portable = directory.join("runtime").join("desktop");
+    if portable.join("quickextract-worker.exe").is_file() {
+        return Ok(portable);
+    }
     if directory.join("quickextract-worker.exe").is_file() {
         return Ok(directory);
     }
@@ -129,8 +142,9 @@ fn worker_temp_dir_for_project(
         )),
         "output" => Ok(None),
         "app" => Ok(Some(
-            data_directory()?
-                .join("temp")
+            project_root
+                .join(".work")
+                .join("t")
                 .to_string_lossy()
                 .into_owned(),
         )),
@@ -471,7 +485,7 @@ async fn open_vault_window(app: tauri::AppHandle) -> Result<(), String> {
         window.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    let directory = app_directory().map_err(|e| e.to_string())?.join("runtime");
+    let directory = data_directory().map_err(|e| e.to_string())?.join("runtime");
     fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -607,6 +621,10 @@ mod tests {
     #[test]
     fn portable_root_selection() {
         assert_eq!(
+            project_root_for_worker(Path::new(r"D:\QuickExtract\runtime\desktop")),
+            PathBuf::from(r"D:\QuickExtract")
+        );
+        assert_eq!(
             project_root_for_worker(Path::new(r"C:\QuickExtract\release\QuickExtract")),
             PathBuf::from(r"C:\QuickExtract")
         );
@@ -621,11 +639,15 @@ mod tests {
     }
     #[test]
     fn temp_mode_maps_to_optional_worker_path() {
-        let project = Path::new(r"C:\QuickExtract");
+        let project = Path::new(r"D:\QuickExtract");
         assert_eq!(
             worker_temp_dir_for_project(&json!({"temp_mode":"auto","temp_dir":"ignored"}), project)
                 .unwrap(),
-            Some(r"C:\QuickExtract\.work\t".into())
+            Some(r"D:\QuickExtract\.work\t".into())
+        );
+        assert_eq!(
+            worker_temp_dir_for_project(&json!({"temp_mode":"app"}), project).unwrap(),
+            Some(r"D:\QuickExtract\.work\t".into())
         );
         assert_eq!(
             worker_temp_dir_for_project(
@@ -676,7 +698,7 @@ fn main() {
         .manage(Organizer::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let directory = app_directory()
+            let directory = data_directory()
                 .map_err(std::io::Error::other)?
                 .join("runtime");
             fs::create_dir_all(&directory)?;

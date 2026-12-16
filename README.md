@@ -1,12 +1,12 @@
 # 快速解压
 
-桌面版与本地网页版共用 Rust 解压内核和 React 界面。发布物可直接运行，源码、工具链、缓存和临时文件均位于本目录。
+桌面版与本地网页版共用 Rust 解压内核和 React 界面。0.6.2 正式发布物可直接运行；源码、开发工具链、缓存和测试临时文件保留在工作区，不随便携包发布。
 
 ## 直接运行
 
-- 桌面版：双击本地构建的 `Start-Desktop.exe`，或直接打开 `release/QuickExtract/QuickExtract.exe`。这些 EXE 不纳入 Git，首次克隆后先运行 `scripts/Build-Release.ps1` 生成。
-- 网页版（本机）：双击本地构建的 `Start-Web.exe`。它会启动本机服务、弹出服务窗口，并自动用默认浏览器打开页面；关闭该服务窗口即停止。系统需有 WebView2 或现代浏览器。若系统未自动弹出浏览器，可双击同目录的 [打开网页.url](打开网页.url)（默认地址 `http://127.0.0.1:18787`；若端口被占用，以控制台显示的地址为准）。
-- 开发调试：保留 [Start-Desktop.bat](Start-Desktop.bat) 和 [Start-Web.bat](Start-Web.bat)。它们会编译当前源码的 debug 版本并启动（需要本机已完成依赖安装），改完代码后可直接用它调试，不必每次执行完整发布打包。发布打包只在需求完成时执行。
+- 桌面版：在用户选定的部署目录（例如 `E:\QuickExtract`）运行根目录 `QuickExtract.exe`。
+- 网页版（本机）：在同一部署目录运行根目录 `QuickExtract-Web.exe`；启动器管理自己的本地服务和托盘实例，可通过托盘菜单退出。需要 WebView2 或现代浏览器；服务只绑定 `127.0.0.1`，优先端口 `18787`，被占用则选择可用端口。
+- 开发调试：只在源码工作区使用 `scripts/dev/Start-Desktop.bat` 和 `scripts/dev/Start-Web.bat`，它们编译 debug 版本再启动，不属于部署目录及便携 ZIP。首次使用需安装项目依赖。
 
 桌面/网页 EXE 是本地构建的未签名程序。Windows 若显示“打开文件 - 安全警告 / 无法验证发布者”，这是 Windows 对未签名或带下载来源标记程序的安全策略，不是应用内弹窗。可先运行 `scripts/Unblock-Project.ps1`，或在文件属性中勾选“解除锁定”；若仍出现，需要在 Windows 中调整该目录的安全区域策略，或使用受信任的代码签名证书签名。**从源码构建的本地文件通常不会带下载标记。**
 
@@ -14,29 +14,48 @@
 
 ## 使用方式
 
-桌面版选择输入/输出目录，输入统一密码，选择媒体类型和资源限制。默认只保留图片/视频、保留原压缩包、跳过同名文件、不删除源文件。输入与输出可以相同；同目录时自动建立 `解压结果`，避免把结果重新作为输入。输出按输入相对目录 + 每层归档原文件名组织，保留归档成员原文件名和后缀。可选“精简空的中间目录”（默认关闭）和覆盖同名文件；桌面版可勾选“完整解压成功后删除原始压缩包”，删除前要求分支没有跳过/筛选丢弃且源文件未改变。默认自动暂存改用项目内短路径 `.work/t`（已忽略 Git），避免长路径嵌套导致的创建失败；“输出目录”与“自定义目录”暂存策略仍可选。输出目录诊断在工作进程身份下分步检测路径、写入、空间等，失败时查看具体步骤并重试或更换目录。
+桌面版选择输入/输出目录，输入统一密码，选择媒体类型和资源限制。默认只保留图片/视频、保留原压缩包、跳过同名文件、不删除源文件。输入与输出可以相同；同目录时自动建立 `解压结果`，避免把结果重新作为输入。输出按输入相对目录 + 每层归档原文件名组织，保留归档成员原文件名和后缀。可选“精简空的中间目录”（默认关闭）和覆盖同名文件；桌面版可勾选“完整解压成功后删除原始压缩包”，删除前要求分支没有跳过/筛选丢弃且源文件未改变。默认自动暂存改用应用安装根目录短路径 `.work/t`（已忽略 Git），避免长路径嵌套导致的创建失败；“输出目录”与“自定义目录”暂存策略仍可选。输出目录诊断在工作进程身份下分步检测路径、写入、空间等，失败时查看具体步骤并重试或更换目录。
 
 网页版支持两种本机处理方式：浏览器可在用户授权后逐个读取本地目录文件并提交处理，完成后按结果清单流式保存至另行授权的本地输出目录；网页目录整理同样通过浏览器文件系统授权先预览再执行，服务端不因选中目录而获得任意磁盘访问权限。传统选择文件或文件夹上传、处理后下载 ZIP 的方式继续兼容。使用前确认授权范围，浏览器不支持目录授权时改用上传/下载。桌面版另提供目录整理（智能整理、全部提升、仅清理空目录；预览后确认、冲突跳过或重命名、恢复上次整理）与独立窗口本机密码管理（默认明文表格展示、按备注或密码搜索、增删改、批量删除、复制；备注可留空，旧 DPAPI 加密库与原备注不变，按记录 ID 编辑）；密码只在桌面本机 UI 返回，持久化仍由 Windows DPAPI 加密，绝不打印在日志中。解压页面使用单一密码组合框选用或主动记住，验证成功后可询问保存；密码库不在网页版提供，也不会自动逐一尝试已存密码；整理与解压不能同时运行。桌面高级选项可设置自动、应用、输出或自定义临时目录，并可重新检测输出目录可用性。任务的“部分完成”“未发现压缩包”“全部跳过”等结果分开显示，仅在有实际输出且报告明确为 partial 时显示部分完成；零输出不提示下载或已保存，失败且零输出不显示 100%。解压与整理页面的主要操作按钮吸顶，滚动长列表时仍可使用。桌面与网页版分别提供适合各自授权/下载方式的使用指南。
 
-## 0.6.1 便携包与用户自主安装（Windows）
+## 0.6.2 便携布局与本地部署（Windows）
 
-先在项目内完成正式发布构建，再由用户手动运行生成脚本；不会自动安装：
+先在工作区完成正式发布构建和白名单打包。正式目录下源码工作区为 `E:\QuickExtract\workspace`，便携 ZIP 位于部署根目录下的 `E:\QuickExtract\packages\QuickExtract-0.6.2.zip`；ZIP 根就是可部署文件布局。测试脚本只读 ZIP，不会写入部署目标：
 
 ```powershell
 .\scripts\Build-Release.ps1
 .\scripts\New-PortablePackage.ps1
-# 生成 release\packages\QuickExtract-0.6.1.zip；可用 -OutputDirectory 指定项目内其他目录
+.\tests\portable-layout.ps1 -Package 'E:\QuickExtract\packages\QuickExtract-0.6.2.zip'
 ```
 
-生成脚本只把桌面与网页正式 EXE、网页入口及入口引用的 JS/CSS、7-Zip 引擎和其许可证说明、`LICENSE-NOTICE.md` 纳入白名单并写入 SHA-256 清单；不复制 `runtime/`、`.qe/`、`.quickextract-data/`、`.work/`、用户资料、密码库或构建缓存。请先退出桌面程序和网页启动器，然后由用户选择固定目录，手动解压并安装：
+部署目录例如 `E:\QuickExtract`（正式源码工作区为 `E:\QuickExtract\workspace`）；两种入口都在部署根目录。便携包内约定如下：
 
-```powershell
-Expand-Archive -LiteralPath '.\release\packages\QuickExtract-0.6.1.zip' -DestinationPath '.\release\packages\QuickExtract-0.6.1' -ErrorAction Stop
-.\scripts\Install-PortablePackage.ps1 -PackageDirectory '.\release\packages\QuickExtract-0.6.1' -InstallDirectory 'E:\QuickExtract'
-# 也可由用户自行改选其他已存在父目录下的固定路径
+```text
+E:\QuickExtract\
+├─ QuickExtract.exe
+├─ QuickExtract-Web.exe
+├─ portable-manifest.json       # 部署文件的 SHA-256 清单
+├─ LICENSE-NOTICE.md
+├─ 使用说明.txt
+├─ runtime\
+│  ├─ desktop\
+│  │  ├─ quickextract-worker.exe
+│  │  └─ 7zip\                  # 引擎及其许可证
+│  └─ web\
+│     ├─ quickextract-api.exe
+│     ├─ quickextract-worker.exe
+│     ├─ 7zip\                  # 引擎及其许可证
+│     └─ web\                   # index.html 和引用的 JS/CSS
+├─ data\web-instances\          # Web 日志、状态及实例元数据；运行时创建，不属于 ZIP
+├─ .work\web\                   # Web 独立实例临时工作文件；运行时创建，不属于 ZIP
+├─ .work\t\                     # 桌面版默认短路径临时区；运行时创建，不属于 ZIP
+├─ workspace\                   # 源码与 scripts/dev，保留在部署根但不属于 ZIP
+└─ packages\QuickExtract-0.6.2.zip  # 包本身，不位于 ZIP 内
 ```
 
-安装工具先验证清单和所有文件哈希，并将待部署文件暂存于目标目录同盘；仅更新已登记的正式文件，拒绝覆盖现有用户内容。部署过程中若文件被占用或写入失败，会尝试回滚已更换的正式文件，若回滚异常则保留 `.qe-update-*` 备份并报告路径供人工恢复。原有 `.quickextract-data/passwords.dat`（Windows DPAPI 密码库）及任何 `runtime/`、`.qe/` 用户数据不被打包、搬移或覆盖；旧目录中的密码库不会自动转移到新目录。如果要沿用原密码库，请自行确认原目录及账户的备份与迁移方式，勿让新安装脚本处理真实数据。工具不自动提权、不修改 Windows 安全策略或进程完整性，也不会自行向项目外的目录安装；示例安装命令须由用户在本机主动运行。
+白名单清单仅登记发布必需的程序、引擎与网页静态资源以及许可证说明，不包含任何运行时生成的数据。源码工作区内 `scripts/dev/Start-Desktop.bat`、`scripts/dev/Start-Web.bat`、`.build-tools/` 和构建缓存也不属于便携包；ZIP 不包含部署根的 `data/`、`.work/`、`workspace/`、`packages/`、密码库或用户文件。已有用户数据应保留在原位，不能通过清理发布文件间接删除。启动器只管理其自己启动的子进程，不清理其他实例或用户进程。
+
+如需在本机部署，**由用户确认目标后**运行 `scripts/Publish-Local.ps1`；默认部署目标为源码工作区的**父目录**，即 `E:\QuickExtract\workspace` 的父目录 `E:\QuickExtract`。该脚本会写到工作区外，请勿误当作仅检查 ZIP 的测试。先退出对应应用并备份数据，再由用户决定是否实际部署；清单校验与离线隔离测试可先在工作区完成。
 
 ## 目录结构
 
@@ -47,12 +66,12 @@ packages/ui/         桌面/网页共享 React 组件、协议、样式
 crates/core/         Rust 解压核心
 crates/worker/       独立工作进程（stdin/stdout JSON 协议）
 services/api/        Axum 本机网页服务：上传、状态、取消、结果 ZIP
-scripts/             构建环境、发布构建、网页启动
+scripts/             构建环境、便携打包、手动本地部署；dev/ 仅工作区调试入口
 tests/               真实样例验收脚本
 docs/                用户提供的样例
 design/              技术方案
 legacy/python/       旧 Python 原型（仅供对照）
-release/             可直接运行的发布物
+release/             工作区内构建中间产物；正式便携包在部署根 packages/
 .build-tools/        项目内 Rust 工具链、Cargo/pnpm 缓存、临时文件
 ```
 
@@ -73,9 +92,11 @@ cargo test -p quickextract-core
 
 $env:QUICKEXTRACT_SAMPLE_PASSWORD='<原 ZIP 样例密码>'
 $env:QUICKEXTRACT_7Z_SAMPLE_PASSWORD='<7z 样例密码>'
-python tests/verify_samples.py release/QuickExtract/quickextract-worker.exe
-python tests/verify_7z_sample.py release/QuickExtract/quickextract-worker.exe
+python tests/verify_samples.py runtime/desktop/quickextract-worker.exe
+python tests/verify_7z_sample.py runtime/desktop/quickextract-worker.exe
 node tests/desktop-smoke.mjs release/QuickExtract/QuickExtract.exe
+# 隔离验证正式便携 ZIP；若 -Package 省略，按工作区位置寻找部署根 packages/
+.\tests\portable-layout.ps1 -Package 'E:\QuickExtract\packages\QuickExtract-0.6.2.zip'
 node tests/web-smoke.mjs
 ```
 
@@ -101,9 +122,9 @@ docs.zi删.png/123.zi删.mp4/123.jpg
 
 ## 开发调试与仓库
 
-- 调试源码：`Start-Desktop.bat` / `Start-Web.bat` 调用 `scripts/Start-Desktop-Dev.ps1` / `scripts/Start-Web-Dev.ps1`，执行 Vite 构建和 Rust debug 编译，不生成发布包。首次使用前需已安装 pnpm 依赖（可先运行一次 `scripts/Build-Release.ps1`，或在项目根目录执行 `pnpm install`）。
-- 发布打包：功能完成后执行 `scripts/Build-Release.ps1`，生成 `release/` 和根目录 EXE。
-- `.gitignore` 已排除 `target/`、`node_modules/`、`.build-tools/`、`.work/`、`.dsh-meow/`、`release/`、根目录 EXE、运行 profile 和临时输出；不要提交 `.dsh-meow`（含本地会话/记忆数据）。
+- 调试源码：只在工作区执行 `scripts/dev/Start-Desktop.bat` 或 `scripts/dev/Start-Web.bat`，通过开发脚本执行 Vite 构建与 Rust debug 编译；不属于正式部署。首次使用需安装 pnpm 依赖（可先运行一次 `scripts/Build-Release.ps1`，或在工作区执行 `pnpm install`）。
+- 发布打包：功能完成后在工作区执行 `scripts/Build-Release.ps1` 与 `scripts/New-PortablePackage.ps1`，使用 `tests/portable-layout.ps1` 验证 ZIP，再由用户决定是否运行 `scripts/Publish-Local.ps1` 更新部署根目录。
+- `.gitignore` 排除 `target/`、`node_modules/`、`.build-tools/`、`.work/`、`.dsh-meow/`、`release/`、构建 EXE、运行 profile 和临时输出；不要提交 `.dsh-meow`（含本地会话/记忆数据）。
 - 样例数据、密码和设计文档：样例位于 `docs/`，仅供本地验收，不修改也不提交 `docs/`；密码及桌面本机密码库不写入仓库，验收时用环境变量 `QUICKEXTRACT_SAMPLE_PASSWORD` 传入。
 - 仓库尚未包含项目许可证，公开前需要确定许可证；第三方工具提示见 [LICENSE-NOTICE.md](LICENSE-NOTICE.md)。
 
@@ -111,6 +132,6 @@ docs.zi删.png/123.zi删.mp4/123.jpg
 
 仓库地址：<https://github.com/OvO641651/uncompress_software>，主分支 `main`。
 
-以后每次完成代码、文档或功能更新，都要提交并推送到该仓库备份；调试阶段可用 `.bat` 做 debug 构建，需求完成后再执行 `scripts/Build-Release.ps1` 并提交。不要提交 `docs/`、`.dsh-meow/`、`.build-tools/`、`node_modules/`、`target/`、`release/`、根目录 EXE、运行 profile、日志或任何密码/私钥/令牌。发布物使用 GitHub Releases 或本地发布目录管理。
+版本发布和仓库备份应由仓库负责人按其流程决定；本地开发可在工作区使用 `scripts/dev/*.bat`，正式发布前构建并验证便携 ZIP。不要提交 `docs/`、`.dsh-meow/`、`.build-tools/`、`node_modules/`、`target/`、`release/`、构建 EXE、运行 profile、日志或任何密码/私钥/令牌。发布物使用 GitHub Releases 或本地发布目录管理。
 
 技术背景见 [v0.4 问题诊断与技术方案](design/问题诊断与技术方案-v0.4.md) 和 [v0.3 方案](design/快速解压软件技术方案-v0.3.md)。

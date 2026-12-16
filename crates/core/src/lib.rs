@@ -2209,7 +2209,9 @@ mod tests {
         assert_eq!(report.source_count, 0);
         assert_eq!(report.error_code.as_deref(), Some("INPUT_NOT_FOUND"));
         assert!(report.message.contains("输入位置不存在"));
-        assert!(!report.message.contains(temp.path().to_string_lossy().as_ref()));
+        assert!(!report
+            .message
+            .contains(temp.path().to_string_lossy().as_ref()));
     }
 
     #[test]
