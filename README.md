@@ -1,0 +1,90 @@
+# 快速解压
+
+桌面版与本地网页版共用 Rust 解压内核和 React 界面。发布物可直接运行，源码、工具链、缓存和临时文件均位于本目录。
+
+## 直接运行
+
+- 桌面版：双击本地构建的 `Start-Desktop.exe`，或直接打开 `release/QuickExtract/QuickExtract.exe`。这些 EXE 不纳入 Git，首次克隆后先运行 `scripts/Build-Release.ps1` 生成。
+- 网页版（本机）：双击本地构建的 `Start-Web.exe`。它会启动本机服务、弹出服务窗口，并自动用默认浏览器打开页面；关闭该服务窗口即停止。系统需有 WebView2 或现代浏览器。若系统未自动弹出浏览器，可双击同目录的 [打开网页.url](打开网页.url)（默认地址 `http://127.0.0.1:18787`；若端口被占用，以控制台显示的地址为准）。
+- 开发调试：保留 [Start-Desktop.bat](Start-Desktop.bat) 和 [Start-Web.bat](Start-Web.bat)。它们会编译当前源码的 debug 版本并启动（需要本机已完成依赖安装），改完代码后可直接用它调试，不必每次执行完整发布打包。发布打包只在需求完成时执行。
+
+桌面/网页 EXE 是本地构建的未签名程序。Windows 若显示“打开文件 - 安全警告 / 无法验证发布者”，这是 Windows 对未签名或带下载来源标记程序的安全策略，不是应用内弹窗。可先运行 `scripts/Unblock-Project.ps1`，或在文件属性中勾选“解除锁定”；若仍出现，需要在 Windows 中调整该目录的安全区域策略，或使用受信任的代码签名证书签名。**从源码构建的本地文件通常不会带下载标记。**
+
+网页版目前只监听 `127.0.0.1`，是本地验收服务，没有登录、多用户隔离、公网 TLS 和限流，**不要直接暴露到公网**。
+
+## 使用方式
+
+桌面版选择输入/输出目录（输出不能等于输入、位于输入内或包含输入），输入统一密码，选择媒体类型和资源限制。默认只保留图片/视频、保留原压缩包、跳过同名文件、不删除源文件。输出按输入相对目录 + 每层归档原文件名组织，保留归档成员原文件名和后缀。可勾选覆盖同名文件；桌面版可勾选“完整解压成功后删除原始压缩包”，删除前要求分支没有跳过/筛选丢弃且源文件未改变。
+
+网页版通过浏览器选择文件或整个文件夹，保留相对路径，上传后使用同一内核处理，完成后下载结果 ZIP。
+
+## 目录结构
+
+```text
+apps/desktop/        桌面端 Vite 入口；src-tauri 为 Tauri 窗口与任务桥接
+apps/web/            网页端 Vite 入口
+packages/ui/         桌面/网页共享 React 组件、协议、样式
+crates/core/         Rust 解压核心
+crates/worker/       独立工作进程（stdin/stdout JSON 协议）
+services/api/        Axum 本机网页服务：上传、状态、取消、结果 ZIP
+scripts/             构建环境、发布构建、网页启动
+tests/               真实样例验收脚本
+docs/                用户提供的样例
+design/              技术方案
+legacy/python/       旧 Python 原型（仅供对照）
+release/             可直接运行的发布物
+.build-tools/        项目内 Rust 工具链、Cargo/pnpm 缓存、临时文件
+```
+
+## 当前支持范围和限制
+
+- **已实现并验证：ZIP（含 WinZip AES 加密 ZIP）**。样本 `.zi删.png`、`.zi`、`.zi1`、`.zi删.mp4` 都能按实际归档结构识别并递归处理。
+- 媒体按内容签名识别后筛选；输出保留原始文件名和后缀。视频仅做常见容器签名判断，未验证视频轨。
+- **未集成 360、7-Zip、RAR、7z 外部引擎。** 实测 `360zip.exe -X` 能解出未加密样本，但进程写完后不退出，也没有可验证的无人值守密码参数；为避免挂起和弹窗，自动模式使用 Rust 内置 ZIP/AES 引擎，界面不再提供会失败的 360/7-Zip 选项。后续补齐多格式需增加能力矩阵、超时和结果校验。
+- 网页服务为内存任务表，重启后历史清空；启动清理旧临时目录，成功任务打包结果 ZIP 后删除输入和中间输出；上传上限 2 GiB、并发 4。未实现持久任务、断点续传、多用户认证、病毒扫描、公网部署。
+
+## 验收
+
+```powershell
+. .\scripts\Enter-BuildEnvironment.ps1
+cargo test -p quickextract-core
+
+$env:QUICKEXTRACT_SAMPLE_PASSWORD='<样例密码>'
+python tests/verify_samples.py release/QuickExtract/quickextract-worker.exe
+node tests/desktop-smoke.mjs release/QuickExtract/QuickExtract.exe
+node tests/web-smoke.mjs
+```
+
+已实测：2 个源归档、5 个 ZIP 节点，输出 `1.jpg`、`12.jpg`、`123.jpg`，失败 0；三张图均为 2,716,701 字节 GIF，SHA-256 同为 `1654ff55df06002b052e6cb95da5e7cbce8c0b51d02cb199424d9219465f3ca3`。输出路径为：
+
+```text
+docs.zi删.png/12.zi/12.jpg
+docs.zi删.png/123.zi删.mp4/123.jpg
+123/1.zi1/1.zip.123/1.jpg
+```
+
+桌面 EXE 通过 `desktop-smoke.mjs` 真实启动 WebView、填写路径与密码并点击开始；网页服务通过 `web-smoke.mjs` 上传、轮询并下载结果 ZIP。Rust 核心测试覆盖路径穿越、内容媒体识别、冲突跳过/覆盖、输出目录约束、内层失败不删除源归档。样例中没有真实视频，`.mp4` 成员本身是中间 ZIP。
+
+## 构建
+
+```powershell
+. .\scripts\Build-Release.ps1
+```
+
+`Enter-BuildEnvironment.ps1` 把 `CARGO_HOME`、`RUSTUP_HOME`、`TEMP/TMP`、npm 缓存和 Cargo target 指向项目内 `.build-tools/` 与 `target/`，并初始化 MSVC 环境。使用的外部组件是机器预装的 Visual Studio 2017（`D:\VS2017`）、Windows SDK、WebView2、Node.js 和浏览器，没有复制进项目；此前 rustup 写入用户目录 `.cargo\bin` 被拒绝，后改为项目内安装。
+
+## 开发调试与仓库
+
+- 调试源码：`Start-Desktop.bat` / `Start-Web.bat` 调用 `scripts/Start-Desktop-Dev.ps1` / `scripts/Start-Web-Dev.ps1`，执行 Vite 构建和 Rust debug 编译，不生成发布包。首次使用前需已安装 pnpm 依赖（可先运行一次 `scripts/Build-Release.ps1`，或在项目根目录执行 `pnpm install`）。
+- 发布打包：功能完成后执行 `scripts/Build-Release.ps1`，生成 `release/` 和根目录 EXE。
+- `.gitignore` 已排除 `target/`、`node_modules/`、`.build-tools/`、`.dsh-meow/`、`release/`、根目录 EXE、运行 profile 和临时输出；不要提交 `.dsh-meow`（含本地会话/记忆数据）。
+- 样例数据、密码和设计文档：样例位于 `docs/`；密码不写入仓库，验收时用环境变量 `QUICKEXTRACT_SAMPLE_PASSWORD` 传入。
+- 仓库尚未包含项目许可证，公开前需要确定许可证；第三方工具提示见 [LICENSE-NOTICE.md](LICENSE-NOTICE.md)。
+
+## GitHub 仓库与备份
+
+仓库地址：<https://github.com/OvO641651/uncompress_software>，主分支 `main`。
+
+以后每次完成代码、文档或功能更新，都要提交并推送到该仓库备份；调试阶段可用 `.bat` 做 debug 构建，需求完成后再执行 `scripts/Build-Release.ps1` 并提交。不要提交 `.dsh-meow/`、`.build-tools/`、`node_modules/`、`target/`、`release/`、根目录 EXE、运行 profile、日志或任何密码/私钥/令牌。发布物使用 GitHub Releases 或本地发布目录管理。
+
+技术背景见 [v0.3 方案](design/快速解压软件技术方案-v0.3.md)。

@@ -1,0 +1,17 @@
+/.build-tools/
+/.quickextract-api/
+/target/
+/node_modules/
+/apps/*/dist/
+/apps/*/node_modules/
+/packages/*/node_modules/
+/apps/desktop/src-tauri/gen/
+/release/
+/release/**/runtime/
+/release/**/scratch/
+/output/
+/Start-Desktop.exe
+/Start-Web.exe
+*.log
+**/__pycache__/
+/.dsh-meow/

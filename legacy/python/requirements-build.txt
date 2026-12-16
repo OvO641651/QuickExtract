@@ -1,0 +1,2 @@
+# Optional: only needed to build a standalone EXE; the app runtime uses Python standard library.
+pyinstaller>=6.0

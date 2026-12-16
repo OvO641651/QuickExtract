@@ -1,0 +1,11 @@
+[package]
+name = "quickextract-launcher"
+version = "0.3.0"
+edition = "2021"
+
+[[bin]]
+name = "quickextract-launcher"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

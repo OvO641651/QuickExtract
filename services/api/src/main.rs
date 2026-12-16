@@ -1,0 +1,515 @@
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, Multipart, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    path::{Component, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    fs,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::{oneshot, Semaphore},
+};
+use tower_http::services::ServeDir;
+const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
+const MAX_FILES: usize = 256;
+const MAX_ACTIVE: usize = 4;
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+#[derive(Clone, Serialize)]
+struct Task {
+    id: String,
+    status: Status,
+    error: Option<String>,
+    report: Option<Value>,
+}
+struct Running {
+    cancel: oneshot::Sender<()>,
+}
+#[derive(Clone)]
+struct App {
+    scratch: PathBuf,
+    worker: PathBuf,
+    tasks: Arc<Mutex<HashMap<String, Task>>>,
+    children: Arc<Mutex<HashMap<String, Running>>>,
+    slots: Arc<Semaphore>,
+}
+fn default_true() -> bool {
+    true
+}
+#[derive(Deserialize)]
+struct Config {
+    password: Option<String>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default)]
+    media: String,
+    #[serde(default = "default_true")]
+    keep_other: bool,
+}
+#[derive(Deserialize, Serialize, Default)]
+struct Limits {
+    max_bytes: u64,
+    max_entries: u64,
+    max_depth: u32,
+}
+fn bad(code: StatusCode, msg: impl ToString) -> Response {
+    (code, Json(json!({"error":msg.to_string()}))).into_response()
+}
+async fn same_origin(headers: HeaderMap, req: axum::http::Request<Body>, next: Next) -> Response {
+    if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site") {
+        return bad(StatusCode::FORBIDDEN, "cross-origin request rejected");
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let expected = format!("http://{host}");
+        if origin != expected {
+            return bad(StatusCode::FORBIDDEN, "cross-origin request rejected");
+        }
+    }
+    next.run(req).await
+}
+fn valid_rel(s: &str) -> bool {
+    let p = PathBuf::from(s);
+    !s.is_empty()
+        && !p.is_absolute()
+        && !s.contains('\\')
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
+    let permit = match a.slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return bad(StatusCode::TOO_MANY_REQUESTS, "task capacity reached"),
+    };
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let dir = a.scratch.join(&id);
+    let input = dir.join("input");
+    let output = dir.join("output");
+    if let Err(e) = fs::create_dir_all(&input).await {
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let (mut config, mut paths): (Option<Config>, Option<Vec<String>>) = (None, None);
+    let (mut files, mut bytes) = (0usize, 0usize);
+    while let Ok(Some(mut field)) = mp.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "config" {
+            if let Ok(t) = field.text().await {
+                config = serde_json::from_str(&t).ok()
+            }
+        } else if name == "paths" {
+            if let Ok(t) = field.text().await {
+                paths = serde_json::from_str(&t).ok()
+            }
+        } else if name == "files" {
+            files += 1;
+            if files > MAX_FILES {
+                let _ = fs::remove_dir_all(&dir).await;
+                return bad(StatusCode::PAYLOAD_TOO_LARGE, "too many files");
+            }
+            let fallback = field.file_name().unwrap_or("").to_string();
+            let rel = paths
+                .as_ref()
+                .and_then(|p| p.get(files - 1))
+                .cloned()
+                .unwrap_or(fallback);
+            if !valid_rel(&rel) {
+                let _ = fs::remove_dir_all(&dir).await;
+                return bad(StatusCode::BAD_REQUEST, "unsafe relative path");
+            }
+            let dest = input.join(&rel);
+            if let Some(parent) = dest.parent() {
+                if fs::create_dir_all(parent).await.is_err() {
+                    return bad(StatusCode::BAD_REQUEST, "invalid path");
+                }
+            }
+            let mut f = match fs::File::create(dest).await {
+                Ok(f) => f,
+                Err(e) => return bad(StatusCode::BAD_REQUEST, e),
+            };
+            loop {
+                match field.chunk().await {
+                    Ok(Some(ch)) => {
+                        bytes += ch.len();
+                        if bytes > MAX_UPLOAD {
+                            let _ = fs::remove_dir_all(&dir).await;
+                            return bad(StatusCode::PAYLOAD_TOO_LARGE, "upload limit exceeded");
+                        }
+                        if f.write_all(&ch).await.is_err() {
+                            return bad(StatusCode::INTERNAL_SERVER_ERROR, "write failed");
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return bad(StatusCode::BAD_REQUEST, e),
+                }
+            }
+        }
+    }
+    let (Some(c), Some(p)) = (config, paths) else {
+        let _ = fs::remove_dir_all(&dir).await;
+        return bad(
+            StatusCode::BAD_REQUEST,
+            "config and paths JSON parts required",
+        );
+    };
+    if files == 0
+        || p.len() != files
+        || c.limits.max_bytes == 0
+        || c.limits.max_entries == 0
+        || c.limits.max_depth > 64
+    {
+        let _ = fs::remove_dir_all(&dir).await;
+        return bad(StatusCode::BAD_REQUEST, "invalid paths/files/limits");
+    };
+    let msg = json!({"id":id,"input":input,"output":output,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"delete_source":false,"engine":"auto"});
+    let mut child = match Command::new(&a.worker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir).await;
+            return bad(StatusCode::SERVICE_UNAVAILABLE, e);
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin
+            .write_all((msg.to_string() + "\n").as_bytes())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+            return bad(StatusCode::INTERNAL_SERVER_ERROR, "worker stdin failed");
+        }
+    }
+    {
+        a.tasks.lock().unwrap().insert(
+            id.clone(),
+            Task {
+                id: id.clone(),
+                status: Status::Running,
+                error: None,
+                report: None,
+            },
+        );
+    }
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    a.children
+        .lock()
+        .unwrap()
+        .insert(id.clone(), Running { cancel: cancel_tx });
+    let b = a.clone();
+    let tid = id.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut child = child;
+        let result = tokio::select! {_ = cancel_rx=>{let _=child.start_kill();let _=child.wait().await;Err("cancelled".to_string())},res=tokio::time::timeout(Duration::from_secs(3600),async{let mut reader=BufReader::new(child.stdout.take().unwrap());let mut last=String::new();loop{let mut line=String::new();let n=reader.read_line(&mut line).await?;if n==0{break}if !line.trim().is_empty(){last=line}}let status=child.wait().await?;Ok::<_,std::io::Error>((status,last))})=>match res{Ok(v)=>v.map_err(|e|e.to_string()),Err(_)=>{let _=child.start_kill();Err("worker timed out".into())}}};
+        b.children.lock().unwrap().remove(&tid);
+        let (mut status, mut report, mut error) = (Status::Failed, None, None);
+        match result {
+            Ok((s, line)) => {
+                let parsed = serde_json::from_str::<Value>(&line).ok();
+                if s.success()
+                    && parsed
+                        .as_ref()
+                        .and_then(|x| x.get("ok"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                {
+                    let out = b.scratch.join(&tid).join("output");
+                    let zip = b.scratch.join(&tid).join("result.zip");
+                    if tokio::task::spawn_blocking(move || pack_result(&out, &zip))
+                        .await
+                        .unwrap_or(false)
+                    {
+                        status = Status::Succeeded;
+                        report = parsed.and_then(|x| x.get("report").cloned().or(Some(x)))
+                    } else {
+                        error = Some("failed to create result ZIP".into())
+                    }
+                } else {
+                    error = parsed
+                        .and_then(|x| x.get("error").and_then(Value::as_str).map(str::to_owned))
+                        .or(Some("worker failed".into()))
+                }
+            }
+            Err(e) => {
+                if e == "cancelled" {
+                    status = Status::Cancelled
+                } else {
+                    error = Some(e)
+                }
+            }
+        }
+        let task_dir = b.scratch.join(&tid);
+        if matches!(status, Status::Succeeded) {
+            let _ = fs::remove_dir_all(task_dir.join("input")).await;
+            let _ = fs::remove_dir_all(task_dir.join("output")).await;
+        } else {
+            let _ = fs::remove_dir_all(&task_dir).await;
+        }
+        if let Some(t) = b.tasks.lock().unwrap().get_mut(&tid) {
+            t.status = status;
+            t.report = report;
+            t.error = error;
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({"id":id,"status":"running"})),
+    )
+        .into_response()
+}
+async fn get_task(State(a): State<App>, Path(id): Path<String>) -> Response {
+    match a.tasks.lock().unwrap().get(&id).cloned() {
+        Some(t) => Json(t).into_response(),
+        None => bad(StatusCode::NOT_FOUND, "task not found"),
+    }
+}
+async fn cancel(State(a): State<App>, Path(id): Path<String>) -> Response {
+    let run = a.children.lock().unwrap().remove(&id);
+    if let Some(r) = run {
+        let _ = r.cancel.send(());
+        if let Some(t) = a.tasks.lock().unwrap().get_mut(&id) {
+            t.status = Status::Cancelled;
+        }
+        Json(json!({"id":id,"status":"cancelled"})).into_response()
+    } else {
+        bad(StatusCode::CONFLICT, "task is not running")
+    }
+}
+fn pack_result(dir: &std::path::Path, zip_path: &std::path::Path) -> bool {
+    use std::{
+        fs::File,
+        io::{Read, Write},
+    };
+    let file = match File::create(zip_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut zip = zip::ZipWriter::new(file);
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let walk = match walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    for e in walk {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let rel = match e.path().strip_prefix(dir) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => return false,
+        };
+        if zip.start_file(rel, options).is_err() {
+            return false;
+        }
+        let mut f = match File::open(e.path()) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let mut buf = [0u8; 65536];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if zip.write_all(&buf[..n]).is_err() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+    zip.finish().is_ok()
+}
+async fn result(State(a): State<App>, Path(id): Path<String>) -> Response {
+    let Some(task) = a.tasks.lock().unwrap().get(&id).cloned() else {
+        return bad(StatusCode::NOT_FOUND, "task not found");
+    };
+    if !matches!(task.status, Status::Succeeded) {
+        return bad(StatusCode::CONFLICT, "task result is not ready");
+    }
+    let f = match fs::File::open(a.scratch.join(&id).join("result.zip")).await {
+        Ok(f) => f,
+        Err(_) => return bad(StatusCode::NOT_FOUND, "result archive unavailable"),
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"result.zip\"",
+        )
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(f)))
+        .unwrap_or_else(|_| bad(StatusCode::INTERNAL_SERVER_ERROR, "response error"))
+}
+#[cfg(windows)]
+fn open_in_browser(target: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let wide = |text: &str| {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let operation = wide("open");
+    let target = wide(target);
+    let empty = [0u16];
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            empty.as_ptr(),
+            empty.as_ptr(),
+            1,
+        )
+    };
+    if (result as isize) <= 32 {
+        use std::os::windows::process::CommandExt;
+        let command_line = format!(
+            "/C start \"\" \"{}\"",
+            String::from_utf16_lossy(&target[..target.len() - 1])
+        );
+        let _ = std::process::Command::new("cmd.exe")
+            .raw_arg(command_line)
+            .spawn();
+    }
+}
+
+#[cfg(not(windows))]
+fn open_in_browser(_target: &str) {}
+
+#[tokio::main]
+async fn main() {
+    let root = env::current_dir().expect("cwd");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(PathBuf::from))
+        .unwrap_or_else(|| root.clone());
+    let local_web = exe_dir.join("web");
+    let release_web = exe_dir.join("release").join("Web");
+    let web_root = if local_web.join("index.html").is_file() {
+        local_web
+    } else if release_web.join("web").join("index.html").is_file() {
+        release_web.join("web")
+    } else {
+        root.join("apps/web/dist")
+    };
+    let runtime_dir = if exe_dir.join("web").is_dir() {
+        exe_dir.clone()
+    } else if release_web.join("web").is_dir() {
+        release_web
+    } else {
+        exe_dir.clone()
+    };
+    let web = env::var_os("QUICKEXTRACT_WEB_DIST")
+        .map(PathBuf::from)
+        .unwrap_or(web_root);
+    let scratch = env::var_os("QUICKEXTRACT_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| runtime_dir.join("scratch"));
+    let scratch_shortcut_dir = scratch.clone();
+    let bundled_worker = runtime_dir.join("quickextract-worker.exe");
+    let worker = env::var_os("QUICKEXTRACT_WORKER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if bundled_worker.is_file() {
+                bundled_worker
+            } else {
+                root.join("target/release/quickextract-worker.exe")
+            }
+        });
+    fs::create_dir_all(&scratch).await.expect("scratch");
+    if let Ok(mut entries) = fs::read_dir(&scratch).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let _ = fs::remove_dir_all(entry.path()).await;
+        }
+    }
+    let port_env_set = env::var_os("QUICKEXTRACT_PORT").is_some();
+    let port = env::var("QUICKEXTRACT_PORT").unwrap_or_else(|_| "18787".into());
+    let should_open_browser = env::var_os("QUICKEXTRACT_NO_BROWSER").is_none()
+        && (env::var_os("QUICKEXTRACT_OPEN_BROWSER").is_some() || !port_env_set);
+    let app = App {
+        scratch,
+        worker,
+        tasks: Arc::new(Mutex::new(HashMap::new())),
+        children: Arc::new(Mutex::new(HashMap::new())),
+        slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
+    };
+    let api = Router::new()
+        .route("/api/tasks", post(submit))
+        .route("/api/tasks/:id", get(get_task))
+        .route("/api/tasks/:id/cancel", post(cancel))
+        .route("/api/tasks/:id/result", get(result))
+        .with_state(app)
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD + 4 * 1024 * 1024))
+        .layer(middleware::from_fn(same_origin));
+    let app = api.fallback_service(ServeDir::new(web));
+    let bind = if port == "0" {
+        "127.0.0.1:0".to_string()
+    } else {
+        format!("127.0.0.1:{port}")
+    };
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(listener) => listener,
+        Err(error) if port != "0" => {
+            eprintln!("Port {port} is unavailable ({error}); selecting an available local port");
+            tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback fallback")
+        }
+        Err(error) => panic!("bind loopback: {error}"),
+    };
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    eprintln!("listening at {url}");
+    if should_open_browser {
+        let shortcut = scratch_shortcut_dir.join("quickextract-web.url");
+        let shortcut_contents = format!("[InternetShortcut]\r\nURL={url}\r\n");
+        if fs::write(&shortcut, shortcut_contents).await.is_ok() {
+            open_in_browser(&shortcut.to_string_lossy());
+        } else {
+            open_in_browser(&url);
+        }
+    }
+    axum::serve(listener, app).await.expect("server")
+}
