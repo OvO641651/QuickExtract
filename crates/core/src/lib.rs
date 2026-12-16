@@ -1,9 +1,11 @@
-use anyhow::{anyhow, Result};
+pub mod organize;
+
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
-    fs::{self, File},
-    io::{Read, Write},
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -59,6 +61,8 @@ pub struct Request {
     /// Zero/absent preserves the original recursive behavior.
     #[serde(default)]
     pub nested_min_bytes: u64,
+    #[serde(default)]
+    pub compact_dirs: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Report {
@@ -69,8 +73,13 @@ pub struct Report {
     pub source_count: u64,
     pub skipped: u64,
     pub threshold_skipped: u64,
+    pub filtered: u64,
     pub engine: String,
     pub result_root: String,
+    pub outcome: String,
+    pub message: String,
+    pub failures: u64,
+    pub password_verified: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -147,6 +156,7 @@ fn media_ok(path: &Path, media: &Media) -> Result<bool> {
     Ok(is_media_header(&bytes, media))
 }
 
+#[cfg(test)]
 fn archive_kind_from_head(head: &[u8]) -> Option<ArchiveKind> {
     if head.starts_with(b"PK\x03\x04")
         || head.starts_with(b"PK\x05\x06")
@@ -162,25 +172,74 @@ fn archive_kind_from_head(head: &[u8]) -> Option<ArchiveKind> {
     }
 }
 
-fn detect_archive(path: &Path) -> Option<ArchiveKind> {
+/// Only scan a bounded prefix; 7z's 32-byte signature header carries its own CRC.
+fn prefix_archive_kind(bytes: &[u8]) -> Option<(ArchiveKind, usize)> {
+    for offset in 0..bytes.len().min(65536) {
+        let tail = &bytes[offset..];
+        if tail.starts_with(b"7z\xbc\xaf'\x1c") && tail.len() >= 32 {
+            let stored = u32::from_le_bytes(tail[8..12].try_into().ok()?);
+            if tail[6] == 0 && crc32fast::hash(&tail[12..32]) == stored {
+                return Some((ArchiveKind::SevenZip, offset));
+            }
+        }
+        if tail.starts_with(b"Rar!\x1a\x07\x01\x00") && tail.len() >= 16 {
+            return Some((ArchiveKind::Rar, offset));
+        }
+        if tail.starts_with(b"Rar!\x1a\x07\x00") && tail.len() >= 7 {
+            return Some((ArchiveKind::Rar, offset));
+        }
+    }
+    None
+}
+
+fn detect_archive(path: &Path) -> Result<Option<ArchiveKind>> {
+    let file =
+        File::open(path).with_context(|| format!("open archive candidate {}", path.display()))?;
     let mut head = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(64)
+    file.take(65536 + 32)
         .read_to_end(&mut head)
-        .ok()?;
-    if let Some(kind) = archive_kind_from_head(&head) {
-        return Some(kind);
+        .with_context(|| format!("read archive candidate {}", path.display()))?;
+    if let Some((kind, _)) = prefix_archive_kind(&head) {
+        return Ok(Some(kind));
     }
-    // A known media header is never sent to the ZIP central-directory parser.
-    if is_media_header(&head, &Media::All) {
-        return None;
-    }
-    // Keep support for self-extracting ZIP files whose PK record is not at byte 0.
-    File::open(path)
+    // A ZIP may be self-extracting: validate its central directory, including
+    // any offset-prefixed ZIP, rather than trusting a stray PK byte sequence.
+    Ok(ZipArchive::new(File::open(path)?)
         .ok()
-        .and_then(|file| ZipArchive::new(file).ok())
-        .map(|_| ArchiveKind::Zip)
+        .map(|_| ArchiveKind::Zip))
+}
+
+fn output_io_error(action: &str, path: &Path, error: std::io::Error) -> anyhow::Error {
+    if error.raw_os_error() == Some(5) {
+        anyhow!(
+            "{action} {}: {error}。没有写入权限，请选择其他可写的输出目录。",
+            path.display()
+        )
+    } else {
+        anyhow!("{action} {}: {error}", path.display())
+    }
+}
+
+fn create_result_marker(root: &Path) -> Result<()> {
+    let marker = root.join(RESULT_MARKER);
+    // create_new avoids truncating a marker already in use by another run.
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&marker)
+                .map_err(|error| output_io_error("检查结果标记", &marker, error))?;
+            if metadata.is_file() && !is_link(&metadata) {
+                Ok(())
+            } else {
+                Err(anyhow!("结果标记不是普通文件: {}", marker.display()))
+            }
+        }
+        Err(error) => Err(output_io_error("创建结果标记", &marker, error)),
+    }
 }
 
 fn checked_directory(path: &Path) -> Result<()> {
@@ -189,11 +248,15 @@ fn checked_directory(path: &Path) -> Result<()> {
             checked_directory(parent)?;
         }
     }
-    fs::create_dir_all(path)?;
+    fs::create_dir_all(path).map_err(|error| output_io_error("创建输出目录", path, error))?;
     for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        let metadata = fs::symlink_metadata(component)?;
+        let metadata = fs::symlink_metadata(component)
+            .map_err(|error| output_io_error("检查输出目录", component, error))?;
         if is_link(&metadata) {
-            return Err(anyhow!("output directory contains a link or reparse point"));
+            return Err(anyhow!(
+                "输出目录包含链接或重解析点: {}",
+                component.display()
+            ));
         }
     }
     Ok(())
@@ -341,7 +404,7 @@ fn process_extracted_file(
 ) -> Result<()> {
     let size = fs::metadata(staged)?.len();
     let probe = req.nested_min_bytes == 0 || size >= req.nested_min_bytes;
-    let kind = if probe { detect_archive(staged) } else { None };
+    let kind = if probe { detect_archive(staged)? } else { None };
     if !probe {
         report.threshold_skipped += 1;
     }
@@ -351,11 +414,16 @@ fn process_extracted_file(
             return Ok(());
         }
         if out.exists() && !out.is_dir() && req.overwrite {
+            let metadata = fs::symlink_metadata(out)?;
+            if is_link(&metadata) || !metadata.is_file() {
+                return Err(anyhow!("unsafe existing destination: {}", out.display()));
+            }
             fs::remove_file(out)?;
         }
         extract_archive(staged, out, req, depth + 1, report)?;
     } else {
         if !req.keep_other && !media_ok(staged, &req.media)? {
+            report.filtered += 1;
             report.skipped += 1;
             return Ok(());
         }
@@ -364,9 +432,13 @@ fn process_extracted_file(
             return Ok(());
         }
         if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent)?;
+            checked_directory(parent)?;
         }
         if out.exists() {
+            let metadata = fs::symlink_metadata(out)?;
+            if is_link(&metadata) || !metadata.is_file() {
+                return Err(anyhow!("unsafe existing destination: {}", out.display()));
+            }
             fs::remove_file(out)?;
         }
         fs::rename(staged, out)?;
@@ -392,6 +464,7 @@ fn extract_zip_archive(
     let stage = tempfile::Builder::new()
         .prefix(".quickextract-")
         .tempdir_in(dest)?;
+    let mut staged_files = Vec::new();
     for index in 0..archive.len() {
         if report.entries >= req.limits.max_entries {
             return Err(anyhow!("maximum entries exceeded"));
@@ -404,9 +477,10 @@ fn extract_zip_archive(
         };
         let rel = safe_rel(Path::new(entry.name()))?;
         if entry.is_dir() {
-            fs::create_dir_all(dest.join(rel))?;
+            checked_directory(&dest.join(rel))?;
             continue;
         }
+        let encrypted = entry.encrypted();
         let staged = stage.path().join(format!("{index}.part"));
         let mut writer = File::create(&staged)?;
         let mut buffer = [0u8; 65536];
@@ -425,8 +499,27 @@ fn extract_zip_archive(
             writer.write_all(&buffer[..read])?;
         }
         drop(writer);
-        let out = dest.join(&rel);
-        process_extracted_file(&staged, &out, req, depth, report)?;
+        if encrypted {
+            report.password_verified = true;
+        }
+        staged_files.push((staged, rel));
+    }
+    deliver_staged_files(&staged_files, dest, req, depth, report)
+}
+
+fn deliver_staged_files(
+    files: &[(PathBuf, PathBuf)],
+    dest: &Path,
+    req: &Request,
+    depth: u32,
+    report: &mut Report,
+) -> Result<()> {
+    for (staged, rel) in files {
+        let out = dest.join(rel);
+        if let Some(parent) = out.parent() {
+            checked_directory(parent)?;
+        }
+        process_extracted_file(staged, &out, req, depth, report)?;
     }
     Ok(())
 }
@@ -460,7 +553,24 @@ fn extract_7zip_archive(
         password_arg.push(password);
         command.arg(password_arg);
     }
-    command.arg(src);
+    // 7-Zip accepts some prefixed archives, but a temporary prefix-free copy
+    // is reliable for 7z while avoiding any modification of the source.
+    let mut header = vec![0u8; 65536 + 32];
+    let read = File::open(src)?.read(&mut header)?;
+    let prefix = prefix_archive_kind(&header[..read])
+        .filter(|(kind, _)| *kind == ArchiveKind::SevenZip)
+        .map(|(_, offset)| offset)
+        .unwrap_or(0);
+    let stripped = stage.path().join("input.7z");
+    let engine_input = if prefix > 0 {
+        let mut source = File::open(src)?;
+        source.seek(SeekFrom::Start(prefix as u64))?;
+        std::io::copy(&mut source, &mut File::create(&stripped)?)?;
+        &stripped
+    } else {
+        src
+    };
+    command.arg(engine_input);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -477,7 +587,7 @@ fn extract_7zip_archive(
             .lines()
             .filter(|line| !line.trim().is_empty())
             .collect();
-        let detail = tail
+        let mut detail = tail
             .iter()
             .rev()
             .take(3)
@@ -487,6 +597,9 @@ fn extract_7zip_archive(
             .rev()
             .collect::<Vec<_>>()
             .join(" | ");
+        if let Some(password) = req.password.as_ref().filter(|s| !s.is_empty()) {
+            detail = detail.replace(password, "[redacted]");
+        }
         return Err(anyhow!(
             "7z engine could not extract {} (exit {}): {}",
             src.display(),
@@ -499,10 +612,12 @@ fn extract_7zip_archive(
     let files: Vec<PathBuf> = WalkDir::new(&extraction_root)
         .follow_links(false)
         .into_iter()
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.into_path())
+        .map(|entry| entry.map(|entry| entry.into_path()))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
         .filter(|path| path.is_file())
         .collect();
+    let mut staged_files = Vec::new();
     for staged in files {
         let size = fs::metadata(&staged)?.len();
         report.bytes = report
@@ -516,8 +631,117 @@ fn extract_7zip_archive(
             .strip_prefix(&extraction_root)
             .map_err(|_| anyhow!("invalid extracted path"))?;
         let rel = safe_rel(relative)?;
-        let out = dest.join(rel);
-        process_extracted_file(&staged, &out, req, depth, report)?;
+        staged_files.push((staged, rel));
+    }
+    if req.password.as_ref().is_some_and(|value| !value.is_empty()) {
+        // `-p` succeeds on plain archives, too. The 7z listing includes
+        // "Encrypted = +" only when an entry actually requires a password.
+        let mut listing = Command::new(&engine);
+        listing.arg("l").arg("-slt");
+        if let Some(password) = req.password.as_ref().filter(|value| !value.is_empty()) {
+            let mut password_arg = OsString::from("-p");
+            password_arg.push(password);
+            listing.arg(password_arg);
+        }
+        listing.arg(engine_input);
+        listing
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        hide_window(&mut listing);
+        if let Ok(detail) = listing.output() {
+            if detail.status.success()
+                && String::from_utf8_lossy(&detail.stdout)
+                    .lines()
+                    .any(|line| line.trim() == "Encrypted = +")
+            {
+                report.password_verified = true;
+            }
+        }
+    }
+    deliver_staged_files(&staged_files, dest, req, depth, report)
+}
+
+fn extract_compact_archive(
+    src: &Path,
+    dest: &Path,
+    req: &Request,
+    report: &mut Report,
+) -> Result<()> {
+    let base = dest
+        .parent()
+        .ok_or_else(|| anyhow!("missing result directory"))?;
+    checked_directory(base)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".quickextract-compact-")
+        .tempdir_in(base)?;
+    let stage_dest = stage.path().join("result");
+    let mut staged_report = Report {
+        bytes: report.bytes,
+        entries: report.entries,
+        ..Default::default()
+    };
+    extract_archive(src, &stage_dest, req, 0, &mut staged_report)?;
+    let files: Vec<PathBuf> = staged_report
+        .outputs
+        .iter()
+        .map(|file| {
+            Path::new(file)
+                .strip_prefix(&stage_dest)
+                .map(Path::to_path_buf)
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let targets = organize::compact_paths(&files, false);
+    let mut reserved = std::collections::HashSet::new();
+    let mut moves = Vec::new();
+    for (source_rel, target_rel) in files.iter().zip(targets) {
+        let target_rel = if reserved.insert(target_rel.clone()) {
+            target_rel
+        } else {
+            source_rel.clone()
+        };
+        let source = stage_dest.join(source_rel);
+        let output = dest.join(target_rel);
+        if output.exists() && !req.overwrite {
+            report.skipped += 1;
+            continue;
+        }
+        if let Some(parent) = output.parent() {
+            checked_directory(parent)?;
+        }
+        if output.exists() {
+            let metadata = fs::symlink_metadata(&output)?;
+            if !metadata.is_file() || is_link(&metadata) {
+                return Err(anyhow!(
+                    "destination is not a regular file: {}",
+                    output.display()
+                ));
+            }
+        }
+        moves.push((source, output));
+    }
+    for (source, output) in moves {
+        if output.exists() {
+            fs::remove_file(&output)?;
+        }
+        fs::rename(&source, &output).with_context(|| {
+            format!(
+                "move compacted file {} to {}",
+                source.display(),
+                output.display()
+            )
+        })?;
+        report.outputs.push(output.to_string_lossy().into_owned());
+        report.entries += 1;
+    }
+    report.bytes = staged_report.bytes;
+    report.archive_count += staged_report.archive_count;
+    report.skipped += staged_report.skipped;
+    report.filtered += staged_report.filtered;
+    report.threshold_skipped += staged_report.threshold_skipped;
+    report.password_verified |= staged_report.password_verified;
+    if staged_report.engine == "rust-zip+7zip" {
+        report.engine = staged_report.engine;
     }
     Ok(())
 }
@@ -529,8 +753,8 @@ fn extract_archive(
     depth: u32,
     report: &mut Report,
 ) -> Result<()> {
-    let kind =
-        detect_archive(src).ok_or_else(|| anyhow!("not a supported archive: {}", src.display()))?;
+    let kind = detect_archive(src)?
+        .ok_or_else(|| anyhow!("not a supported archive: {}", src.display()))?;
     match kind {
         ArchiveKind::Zip => extract_zip_archive(src, dest, req, depth, report),
         ArchiveKind::SevenZip | ArchiveKind::Rar => {
@@ -540,52 +764,74 @@ fn extract_archive(
 }
 
 pub fn extract(req: &Request) -> Result<Report> {
+    if !req.input.exists() {
+        return Err(anyhow!("input does not exist: {}", req.input.display()));
+    }
     if !req.input.is_file() && !req.input.is_dir() {
-        return Err(anyhow!("input does not exist"));
+        return Err(anyhow!(
+            "input is not a regular file or directory: {}",
+            req.input.display()
+        ));
     }
     let input_canonical = resolved_path(&req.input)?;
+    let input_metadata = fs::symlink_metadata(&req.input)?;
+    if is_link(&input_metadata) {
+        return Err(anyhow!(
+            "input is a link or reparse point: {}",
+            req.input.display()
+        ));
+    }
     let output_absolute = resolved_path(&req.output)?;
     if output_absolute.is_file() {
         return Err(anyhow!("output must be a directory"));
     }
     let equal_paths = input_canonical == output_absolute;
     let output_inside_input = output_absolute.starts_with(&input_canonical);
-    fs::create_dir_all(&output_absolute)?;
+    checked_directory(&output_absolute)
+        .with_context(|| format!("prepare output directory {}", output_absolute.display()))?;
     let result_root = if equal_paths {
         let root = choose_equal_result_root(&output_absolute);
-        fs::create_dir_all(&root)?;
-        fs::write(root.join(RESULT_MARKER), b"")?;
+        checked_directory(&root)
+            .with_context(|| format!("prepare result directory {}", root.display()))?;
+        create_result_marker(&root)?;
         root
     } else {
         output_absolute.clone()
     };
     let input_is_dir = input_canonical.is_dir();
-    let skip_result_root = if equal_paths {
+    let skip_result_root = if output_inside_input {
         Some(result_root.clone())
     } else {
         None
     };
     let sources: Vec<PathBuf> = if input_is_dir {
-        WalkDir::new(&input_canonical)
+        let mut found = Vec::new();
+        for entry in WalkDir::new(&input_canonical)
             .follow_links(false)
             .into_iter()
             .filter_entry(|entry| {
-                if !entry.file_type().is_dir() {
-                    return true;
-                }
                 if let Some(root) = skip_result_root.as_ref() {
                     if entry.path().starts_with(root) {
                         return false;
                     }
                 }
-                !is_result_marker_dir(entry.path())
+                !entry.file_type().is_dir() || !is_result_marker_dir(entry.path())
             })
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.into_path())
-            .filter(|path| path.is_file() && detect_archive(path).is_some())
-            .collect()
+        {
+            let entry = entry.with_context(|| format!("scan {}", input_canonical.display()))?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(path)
+                .with_context(|| format!("inspect source {}", path.display()))?;
+            if is_link(&metadata) {
+                continue;
+            }
+            if metadata.is_file() && detect_archive(path)?.is_some() {
+                found.push(path.to_path_buf());
+            }
+        }
+        found
     } else {
-        if detect_archive(&input_canonical).is_none() {
+        if detect_archive(&input_canonical)?.is_none() {
             return Err(anyhow!("input is not a supported archive"));
         }
         vec![input_canonical.clone()]
@@ -596,6 +842,8 @@ pub fn extract(req: &Request) -> Result<Report> {
         source_count: sources.len() as u64,
         ..Default::default()
     };
+    let mut first_failure = None;
+    let mut sources_to_delete = Vec::new();
     for src in sources {
         let rel = if input_is_dir {
             src.strip_prefix(&input_canonical)
@@ -609,16 +857,27 @@ pub fn extract(req: &Request) -> Result<Report> {
         let dest = branch_destination(&result_root, &rel)?;
         if output_inside_input && !equal_paths {
             checked_directory(&dest)?;
-            if !dest.join(RESULT_MARKER).is_file() {
-                fs::write(dest.join(RESULT_MARKER), b"")?;
-            }
+            create_result_marker(&dest)?;
         }
         let before = fs::metadata(&src)?;
         let before_len = before.len();
         let before_time = before.modified().ok();
         let skipped_before = report.skipped;
         let outputs_before = report.outputs.len();
-        extract_archive(&src, &dest, req, 0, &mut report)?;
+        let operation = if req.compact_dirs {
+            extract_compact_archive(&src, &dest, req, &mut report)
+        } else {
+            extract_archive(&src, &dest, req, 0, &mut report)
+        };
+        if let Err(error) =
+            operation.with_context(|| format!("extract {} into {}", src.display(), dest.display()))
+        {
+            report.failures += 1;
+            if first_failure.is_none() {
+                first_failure = Some(error);
+            }
+            continue;
+        }
         let unchanged = fs::metadata(&src)
             .map(|metadata| metadata.len() == before_len && metadata.modified().ok() == before_time)
             .unwrap_or(false);
@@ -627,7 +886,45 @@ pub fn extract(req: &Request) -> Result<Report> {
             && report.outputs.len() > outputs_before
             && unchanged
         {
-            fs::remove_file(src)?;
+            sources_to_delete.push(src);
+        }
+    }
+    if report.failures > 0 && report.outputs.is_empty() {
+        return Err(first_failure.unwrap_or_else(|| anyhow!("all archives failed")));
+    }
+    let (outcome, message) = if report.failures > 0 {
+        (
+            "partial",
+            format!(
+                "部分完成：{} 个归档失败，{} 个文件已输出",
+                report.failures,
+                report.outputs.len()
+            ),
+        )
+    } else if report.source_count == 0 {
+        ("no_archives", "未找到可解压的归档文件".to_string())
+    } else if report.outputs.is_empty() && report.filtered > 0 && report.filtered == report.skipped
+    {
+        ("filtered", "归档内容被筛选条件排除，没有新文件".to_string())
+    } else if report.outputs.is_empty() && report.skipped > 0 {
+        ("skipped", "文件已经存在或被筛选，没有新文件".to_string())
+    } else if report.outputs.is_empty() {
+        ("filtered", "归档没有可输出的文件".to_string())
+    } else {
+        (
+            "completed",
+            format!("解压完成：{} 个文件", report.outputs.len()),
+        )
+    };
+    report.outcome = outcome.into();
+    report.message = message;
+    // A later output-path failure must never delete an earlier successful source.
+    // Be conservative on partial completion: retain every source when any
+    // extraction failed, regardless of which archive triggered the failure.
+    if report.failures == 0 {
+        for source in sources_to_delete {
+            fs::remove_file(&source)
+                .with_context(|| format!("delete successfully extracted source {}", source.display()))?;
         }
     }
     Ok(report)
@@ -650,7 +947,27 @@ mod tests {
             delete_source: false,
             engine: Some("auto".into()),
             nested_min_bytes: 0,
+            compact_dirs: false,
         }
+    }
+
+    #[test]
+    fn output_access_denied_names_operation_and_path() {
+        let path = Path::new("E:/example/output");
+        let error = output_io_error("创建输出目录", path, std::io::Error::from_raw_os_error(5));
+        let text = error.to_string();
+        assert!(text.contains("创建输出目录"));
+        assert!(text.contains("E:/example/output") || text.contains("E:\\example\\output"));
+        assert!(text.contains("请选择其他可写的输出目录"));
+    }
+
+    #[test]
+    fn existing_result_marker_is_not_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join(RESULT_MARKER);
+        fs::write(&marker, b"preserve").unwrap();
+        create_result_marker(temp.path()).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"preserve");
     }
 
     #[test]
@@ -810,6 +1127,105 @@ mod tests {
         config.nested_min_bytes = 0;
         let report = extract(&config).unwrap();
         assert_eq!(report.outputs.len(), 1);
+    }
+
+    #[test]
+    fn prefixed_seven_zip_with_media_header_extracts() {
+        let Some(engine) = find_7zip() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("hello.txt");
+        fs::write(&source, b"archive payload").unwrap();
+        let archive = temp.path().join("plain.7z");
+        assert!(Command::new(engine)
+            .arg("a")
+            .arg("-t7z")
+            .arg(&archive)
+            .arg(&source)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let mut header = vec![0u8; 36];
+        header[4..8].copy_from_slice(b"ftyp");
+        header[8..12].copy_from_slice(b"iso5");
+        let disguised = temp.path().join("clip.zip");
+        let mut writer = File::create(&disguised).unwrap();
+        writer.write_all(&header).unwrap();
+        writer.write_all(&fs::read(archive).unwrap()).unwrap();
+        drop(writer);
+        assert_eq!(
+            detect_archive(&disguised).unwrap(),
+            Some(ArchiveKind::SevenZip)
+        );
+        let report = extract(&request(&disguised, &temp.path().join("output"))).unwrap();
+        assert_eq!(report.outcome, "completed");
+        assert_eq!(report.outputs.len(), 1);
+        assert_eq!(
+            fs::read(temp.path().join("output/clip.zip/hello.txt")).unwrap(),
+            b"archive payload"
+        );
+        assert!(!report.password_verified);
+    }
+
+    #[test]
+    fn prefixed_encrypted_seven_zip_verifies_password() {
+        let Some(engine) = find_7zip() else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("secret.txt");
+        fs::write(&source, b"secret payload").unwrap();
+        let archive = temp.path().join("encrypted.7z");
+        assert!(Command::new(engine)
+            .arg("a")
+            .arg("-t7z")
+            .arg("-pverify-me")
+            .arg(&archive)
+            .arg(&source)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let disguised = temp.path().join("video.zip");
+        let mut writer = File::create(&disguised).unwrap();
+        let mut header = [0u8; 36];
+        header[4..8].copy_from_slice(b"ftyp");
+        header[8..12].copy_from_slice(b"iso5");
+        writer.write_all(&header).unwrap();
+        writer.write_all(&fs::read(&archive).unwrap()).unwrap();
+        drop(writer);
+        let mut config = request(&disguised, &temp.path().join("result"));
+        config.password = Some("verify-me".into());
+        let report = extract(&config).unwrap();
+        assert!(report.password_verified);
+        assert_eq!(
+            fs::read(temp.path().join("result/video.zip/secret.txt")).unwrap(),
+            b"secret payload"
+        );
+    }
+
+    #[test]
+    fn compact_dirs_only_moves_fresh_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("outer.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("folder/deeper/image.png", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"GIF89a-data").unwrap();
+        zip.finish().unwrap();
+        let output = temp.path().join("output");
+        let mut config = request(&archive, &output);
+        config.compact_dirs = true;
+        let report = extract(&config).unwrap();
+        assert_eq!(report.outcome, "completed");
+        assert!(output.join("outer.zip/image.png").is_file());
+        let second = extract(&config).unwrap();
+        assert_eq!(second.outcome, "skipped");
+        assert!(second.outputs.is_empty());
     }
 
     #[test]

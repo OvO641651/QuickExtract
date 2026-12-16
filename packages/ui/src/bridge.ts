@@ -6,12 +6,13 @@ export interface TaskConfig {
   input_dir: string; output_dir: string; password: string;
   overwrite: boolean; delete_source: boolean; media_only: boolean; engine: string;
   media: 'all' | 'image' | 'video'; max_depth: number; max_files: number; max_bytes: number;
-  nested_min_bytes: number;
+  nested_min_bytes: number; compact_dirs: boolean;
 }
 export interface TaskSnapshot {
   id: string; status: string; progress?: number; message?: string;
   current_file?: string; error?: string; report?: Record<string, unknown>;
   logs?: (string | { message: string; level?: string })[];
+  outcome?: 'completed' | 'partial' | 'no_archives' | 'filtered' | 'skipped';
   [key: string]: unknown;
 }
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -25,6 +26,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
+export interface OrganizeOptions { input: string; output: string; mode: 'smart' | 'flat' | 'empty'; keep_top: boolean; clean_empty: boolean; conflict: 'skip' | 'rename' }
+export interface OrganizePreview { token: string; scanned: number; moves: number; conflicts: number; empty_dirs: number; items: { from: string; to: string; status: string }[] }
+export interface OrganizeResult { moved: number; removed: number; skipped: number; errors: string[] }
+export interface VaultEntry { id: string; label: string; last_used: number }
+export interface VaultList { entries: VaultEntry[]; auto_fill: boolean; ask_save: boolean; last_id: string | null }
 export function createBridge(mode: Mode) {
   return {
     async pickDirectory() {
@@ -54,6 +60,15 @@ export function createBridge(mode: Mode) {
       if (mode === 'desktop') await invoke('cancel_task', { taskId });
       else await request(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST' });
     },
-    resultUrl(taskId: string) { return `/api/tasks/${encodeURIComponent(taskId)}/result`; }
+    resultUrl(taskId: string) { return `/api/tasks/${encodeURIComponent(taskId)}/result`; },
+    organizePreview(payload: OrganizeOptions): Promise<OrganizePreview> { return invoke('organize_preview', { payload }); },
+    organizeExecute(token: string): Promise<OrganizeResult> { return invoke('organize_execute', { payload: { token } }); },
+    organizeRecover(): Promise<OrganizeResult> { return invoke('organize_recover', { payload: {} }); },
+    vaultList(): Promise<VaultList> { return invoke('vault_list', { payload: {} }); },
+    vaultRead(id: string): Promise<string> { return invoke('vault_read', { payload: { id } }); },
+    vaultSave(payload: { id?: string; label: string; password: string }): Promise<string> { return invoke('vault_save', { payload }); },
+    vaultDelete(ids: string[]): Promise<void> { return invoke('vault_delete', { payload: { ids } }); },
+    vaultSettings(auto_fill: boolean, ask_save: boolean): Promise<void> { return invoke('vault_settings', { payload: { auto_fill, ask_save } }); },
+    vaultUsed(id: string): Promise<void> { return invoke('vault_used', { payload: { id } }); }
   };
 }

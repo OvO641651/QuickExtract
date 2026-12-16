@@ -46,7 +46,7 @@ fn main() {
                     id: e.id,
                     ok: false,
                     report: None,
-                    error: Some(err.to_string()),
+                    error: Some(format!("{err:#}")),
                 },
             },
             Err(err) => Response {

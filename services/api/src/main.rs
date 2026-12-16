@@ -69,6 +69,8 @@ struct Config {
     keep_other: bool,
     #[serde(default)]
     nested_min_bytes: u64,
+    #[serde(default)]
+    compact_dirs: bool,
 }
 #[derive(Deserialize, Serialize, Default)]
 struct Limits {
@@ -193,7 +195,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         let _ = fs::remove_dir_all(&dir).await;
         return bad(StatusCode::BAD_REQUEST, "invalid paths/files/limits");
     };
-    let msg = json!({"id":id,"input":input,"output":output,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"delete_source":false,"engine":"auto"});
+    let msg = json!({"id":id,"input":input,"output":output,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"delete_source":false,"engine":"auto"});
     let mut child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -251,16 +253,30 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         .and_then(Value::as_bool)
                         == Some(true)
                 {
-                    let out = b.scratch.join(&tid).join("output");
-                    let zip = b.scratch.join(&tid).join("result.zip");
-                    if tokio::task::spawn_blocking(move || pack_result(&out, &zip))
-                        .await
-                        .unwrap_or(false)
-                    {
+                    let worker_report = parsed
+                        .as_ref()
+                        .and_then(|x| x.get("report").cloned())
+                        .or_else(|| parsed.clone());
+                    let outputs = worker_report
+                        .as_ref()
+                        .and_then(|x| x.get("outputs"))
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if outputs == 0 {
                         status = Status::Succeeded;
-                        report = parsed.and_then(|x| x.get("report").cloned().or(Some(x)))
+                        report = worker_report;
                     } else {
-                        error = Some("failed to create result ZIP".into())
+                        let out = b.scratch.join(&tid).join("output");
+                        let zip = b.scratch.join(&tid).join("result.zip");
+                        if tokio::task::spawn_blocking(move || pack_result(&out, &zip))
+                            .await
+                            .unwrap_or(false)
+                        {
+                            status = Status::Succeeded;
+                            report = worker_report;
+                        } else {
+                            error = Some("failed to create result ZIP".into())
+                        }
                     }
                 } else {
                     error = parsed
@@ -369,6 +385,22 @@ async fn result(State(a): State<App>, Path(id): Path<String>) -> Response {
     };
     if !matches!(task.status, Status::Succeeded) {
         return bad(StatusCode::CONFLICT, "task result is not ready");
+    }
+    if task
+        .report
+        .as_ref()
+        .and_then(|x| x.get("outputs"))
+        .and_then(Value::as_array)
+        .map_or(true, Vec::is_empty)
+    {
+        return bad(
+            StatusCode::CONFLICT,
+            task.report
+                .as_ref()
+                .and_then(|x| x.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("没有可下载的文件"),
+        );
     }
     let f = match fs::File::open(a.scratch.join(&id).join("result.zip")).await {
         Ok(f) => f,
