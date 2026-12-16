@@ -1,6 +1,6 @@
 # 快速解压
 
-桌面版与本地网页版共用 Rust 解压内核和 React 界面。0.6.2 正式发布物可直接运行；源码、开发工具链、缓存和测试临时文件保留在工作区，不随便携包发布。
+桌面版与本地网页版共用 Rust 解压内核和 React 界面。0.6.3 便携版可独立安装；源码、开发工具链、缓存和测试临时文件保留在工作区，不随便携包发布。
 
 ## 直接运行
 
@@ -18,17 +18,19 @@
 
 网页版支持两种本机处理方式：浏览器可在用户授权后逐个读取本地目录文件并提交处理，完成后按结果清单流式保存至另行授权的本地输出目录；网页目录整理同样通过浏览器文件系统授权先预览再执行，服务端不因选中目录而获得任意磁盘访问权限。传统选择文件或文件夹上传、处理后下载 ZIP 的方式继续兼容。使用前确认授权范围，浏览器不支持目录授权时改用上传/下载。桌面版另提供目录整理（智能整理、全部提升、仅清理空目录；预览后确认、冲突跳过或重命名、恢复上次整理）与独立窗口本机密码管理（默认明文表格展示、按备注或密码搜索、增删改、批量删除、复制；备注可留空，旧 DPAPI 加密库与原备注不变，按记录 ID 编辑）；密码只在桌面本机 UI 返回，持久化仍由 Windows DPAPI 加密，绝不打印在日志中。解压页面使用单一密码组合框选用或主动记住，验证成功后可询问保存；密码库不在网页版提供，也不会自动逐一尝试已存密码；整理与解压不能同时运行。桌面高级选项可设置自动、应用、输出或自定义临时目录，并可重新检测输出目录可用性。任务的“部分完成”“未发现压缩包”“全部跳过”等结果分开显示，仅在有实际输出且报告明确为 partial 时显示部分完成；零输出不提示下载或已保存，失败且零输出不显示 100%。解压与整理页面的主要操作按钮吸顶，滚动长列表时仍可使用。桌面与网页版分别提供适合各自授权/下载方式的使用指南。
 
-## 0.6.2 便携布局与本地部署（Windows）
+## 0.6.3 便携布局与本地部署（Windows）
 
-正式目录下源码工作区为 `E:\QuickExtract\workspace`，已发布的便携 ZIP 位于部署根目录下的 `E:\QuickExtract\packages\QuickExtract-0.6.2.zip`；ZIP 根就是可部署文件布局。验证已有 ZIP 只读包并在工作区临时目录隔离运行，不会写入部署目标：
+正式目录下源码工作区为 `E:\QuickExtract\workspace`，0.6.3 发布后便携 ZIP 可位于部署根目录下的 `E:\QuickExtract\packages\QuickExtract-0.6.3.zip`；ZIP 根就是可部署文件布局。0.6.3 ZIP 生成后可只读验包并在工作区临时目录隔离运行，不会写入部署目标：
 
 ```powershell
-.\tests\portable-layout.ps1 -Package 'E:\QuickExtract\packages\QuickExtract-0.6.2.zip'
+.\tests\portable-layout.ps1 -Package '<0.6.3 ZIP 路径>'
 ```
 
 发布构建须经用户确认后执行 `scripts/Publish-Local.ps1`；它会在工作区内构建，并在部署根生成 ZIP 和更新程序，不是只读验证命令。仅打包工作区的现有 release 产物可调用 `scripts/New-PortablePackage.ps1`（默认输出在工作区 `release/packages`），需明确区分临时输出与正式发布位置。
 
-部署目录例如 `E:\QuickExtract`（正式源码工作区为 `E:\QuickExtract\workspace`）；两种入口都在部署根目录。便携包内约定如下：
+普通用户推荐将 ZIP 解压在与当前低完整性部署无关的普通目录，用正常权限 PowerShell 运行 `scripts/Install-PortablePackage.ps1 -PackageDirectory '<解压目录>'`，默认目标为当前用户 `%LOCALAPPDATA%\QuickExtract\App`；可显式传 `-InstallDirectory '<独立目录>'`，可选 `-CreateShortcuts` 添加当前用户开始菜单入口。不要直接复制或搬移带低完整性标记的旧 EXE，不要更改 Windows ACL 或提权。安装器拒绝异常低完整性进程/目标及不安全链接，检测暂存 worker 输出探测并核对清单，安装失败回滚受管文件，保留 data、workspace 和未知用户文件。安装前先退出应用并备份，确认 ZIP 与程序、API 的版本一致。旧 `E:\QuickExtract` 部署保留原样，未经用户明确确认不得执行本地发布。
+
+部署目录例如独立的 `%LOCALAPPDATA%\QuickExtract\App`（正式源码工作区为 `E:\QuickExtract\workspace`）；两种入口都在部署根目录。下图仅展示旧部署根 `E:\QuickExtract` 的布局示例，新的独立用户安装目录不包含工作区和既有 packages：
 
 ```text
 E:\QuickExtract\
@@ -50,7 +52,7 @@ E:\QuickExtract\
 ├─ .work\web\                   # Web 独立实例临时工作文件；运行时创建，不属于 ZIP
 ├─ .work\t\                     # 桌面版默认短路径临时区；运行时创建，不属于 ZIP
 ├─ workspace\                   # 源码与 scripts/dev，保留在部署根但不属于 ZIP
-└─ packages\QuickExtract-0.6.2.zip  # 包本身，不位于 ZIP 内
+└─ packages\QuickExtract-0.6.3.zip  # 包本身，不位于 ZIP 内
 ```
 
 白名单清单仅登记发布必需的程序、引擎与网页静态资源以及许可证说明，不包含任何运行时生成的数据。源码工作区内 `scripts/dev/Start-Desktop.bat`、`scripts/dev/Start-Web.bat`、`.build-tools/` 和构建缓存也不属于便携包；ZIP 不包含部署根的 `data/`、`.work/`、`workspace/`、`packages/`、密码库或用户文件。已有用户数据应保留在原位，不能通过清理发布文件间接删除。启动器只管理其自己启动的子进程，不清理其他实例或用户进程。
@@ -95,8 +97,10 @@ $env:QUICKEXTRACT_7Z_SAMPLE_PASSWORD='<7z 样例密码>'
 python tests/verify_samples.py runtime/desktop/quickextract-worker.exe
 python tests/verify_7z_sample.py runtime/desktop/quickextract-worker.exe
 node tests/desktop-smoke.mjs release/QuickExtract/QuickExtract.exe
-# 隔离验证正式便携 ZIP；若 -Package 省略，按工作区位置寻找部署根 packages/
-.\tests\portable-layout.ps1 -Package 'E:\QuickExtract\packages\QuickExtract-0.6.2.zip'
+# 隔离验证 0.6.3 便携 ZIP；若 -Package 省略，按工作区位置寻找部署根 packages/
+.\tests\portable-layout.ps1 -Package '<0.6.3 ZIP 路径>'
+# 可选隔离测试旧 0.6.2 升级、含空格路径与拒绝不安全安装目标（先确认两个 ZIP 和临时目录存在）
+.\tests\install-portable-safety.ps1 -Package '<0.6.3 ZIP 路径>' -PreviousPackage '<0.6.2 ZIP 路径>' -ScratchRoot '.build-tools\temp'
 node tests/web-smoke.mjs
 ```
 

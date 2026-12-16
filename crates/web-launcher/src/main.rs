@@ -26,7 +26,9 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{
-            ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            ShellExecuteExW, Shell_NotifyIconW, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+            NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO,
+            NIM_ADD, NIM_DELETE, NIM_MODIFY,
             NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
@@ -52,6 +54,7 @@ struct Service {
 struct State {
     directory: PathBuf,
     service: Option<Service>,
+    status: String,
 }
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static FALLBACK_WINDOW: AtomicBool = AtomicBool::new(false);
@@ -63,7 +66,7 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 fn error(message: &str) {
-    if std::env::var_os("QUICKEXTRACT_NO_BROWSER").is_some() {
+    if std::env::var_os("QUICKEXTRACT_TEST_STATE_FILE").is_some() {
         eprintln!("QuickExtract launcher: {message}");
         return;
     }
@@ -118,34 +121,64 @@ fn install_root_for_api(runtime: &Path) -> PathBuf {
     }
     runtime.to_path_buf()
 }
-fn open(target: &str) {
-    if std::env::var_os("QUICKEXTRACT_NO_BROWSER").is_some() {
-        return;
+// A test switch suppresses only the unsolicited browser opening. A user click
+// is always an explicit retry, even when the launcher's automatic open is off.
+fn suppress_automatic_browser() -> bool {
+    browser_switch_suppresses(std::env::var("QUICKEXTRACT_NO_BROWSER").ok().as_deref())
+}
+fn browser_switch_suppresses(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+fn browser_port(url: &str) -> Option<u16> {
+    let port = url.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+fn open_with_shell(target: &str) -> Result<(), String> {
+    // Isolated smoke tests observe attempted opens without ever launching a real browser.
+    if std::env::var_os("QUICKEXTRACT_TEST_STATE_FILE").is_some() {
+        let events = std::env::var_os("QUICKEXTRACT_TEST_BROWSER_EVENTS_FILE")
+            .ok_or("测试模式未配置浏览器事件记录路径")?;
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(events)
+            .map_err(|e| format!("无法记录浏览器测试事件：{e}"))?;
+        writeln!(file, "{target}").map_err(|e| format!("无法写入浏览器测试事件：{e}"))?;
+        return Ok(());
     }
-    let code = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            wide("open").as_ptr(),
-            wide(target).as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
+    let verb = wide("open");
+    let target = wide(target);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
     };
-    if (code as isize) <= 32 {
-        error("无法打开浏览器或日志文件。");
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(format!("系统无法打开默认应用（Windows 错误 {}）", unsafe { GetLastError() }));
     }
+    Ok(())
+}
+fn open_browser_with(
+    url: &str,
+    automatic: bool,
+    suppress_auto: bool,
+    is_healthy: impl FnOnce(&str) -> bool,
+    launch: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<bool, String> {
+    if automatic && suppress_auto {
+        return Ok(false);
+    }
+    browser_port(url).ok_or_else(|| "无效的本地网页地址；仅允许 127.0.0.1 的有效端口。".to_string())?;
+    if !is_healthy(url) {
+        return Err("本地网页服务未就绪；请重启服务并查看日志。".into());
+    }
+    launch(url)?;
+    Ok(true)
 }
 fn health(url: &str) -> bool {
-    let Some(port) = url
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|s| s.parse::<u16>().ok())
-    else {
+    let Some(port) = browser_port(url) else {
         return false;
     };
-    if port == 0 {
-        return false;
-    }
     let Ok(address) = ("127.0.0.1", port).to_socket_addrs() else {
         return false;
     };
@@ -278,24 +311,26 @@ fn start_service(state: &mut State) -> Result<(), String> {
         log.display()
     ))
 }
-fn clipboard(hwnd: HWND, text: &str) {
+fn clipboard(hwnd: HWND, text: &str) -> bool {
     let utf16 = wide(text);
     unsafe {
         if OpenClipboard(hwnd) == 0 {
-            error("无法访问剪贴板。");
-            return;
+            notify_failure(hwnd, "无法访问剪贴板。");
+            return false;
         }
         let bytes = utf16.len() * 2;
         let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if mem.is_null() {
             CloseClipboard();
-            return;
+            notify_failure(hwnd, "无法分配剪贴板内存。");
+            return false;
         }
         let ptr = GlobalLock(mem);
         if ptr.is_null() {
             GlobalFree(mem);
             CloseClipboard();
-            return;
+            notify_failure(hwnd, "无法锁定剪贴板内存。");
+            return false;
         }
         std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr as *mut u8, bytes);
         GlobalUnlock(mem);
@@ -303,30 +338,72 @@ fn clipboard(hwnd: HWND, text: &str) {
         if SetClipboardData(13, mem).is_null() {
             GlobalFree(mem);
             CloseClipboard();
-            error("无法复制地址到剪贴板。");
-            return;
+            notify_failure(hwnd, "无法复制地址到剪贴板。");
+            return false;
         }
         CloseClipboard();
     }
+    true
 }
 fn update_fallback(hwnd: HWND) {
     if !FALLBACK_WINDOW.load(Ordering::Relaxed) {
         return;
     }
-    let address = STATE
-        .get()
-        .and_then(|lock| {
-            lock.lock().ok().map(|state| {
-                state
-                    .service
-                    .as_ref()
-                    .map(|s| s.url.clone())
-                    .unwrap_or_else(|| "服务未运行，点击重启服务".to_string())
-            })
-        })
-        .unwrap_or_else(|| "服务未运行".to_string());
+    let message = STATE.get()
+        .and_then(|lock| lock.lock().ok().map(|state| state.status.clone()))
+        .unwrap_or_else(|| "服务状态不可用".to_string());
     unsafe {
-        SetWindowTextW(GetDlgItem(hwnd, 201), wide(&address).as_ptr());
+        SetWindowTextW(GetDlgItem(hwnd, 201), wide(&message).as_ptr());
+    }
+}
+fn tray_status(hwnd: HWND, message: &str, failed: bool) {
+    if FALLBACK_WINDOW.load(Ordering::Relaxed) { return; }
+    let mut icon = NOTIFYICONDATAW::default();
+    icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    icon.hWnd = hwnd;
+    icon.uID = 1;
+    icon.uFlags = NIF_INFO;
+    icon.dwInfoFlags = if failed { NIIF_ERROR } else { NIIF_INFO };
+    for (slot, ch) in icon.szInfoTitle.iter_mut().zip("轻解 · 网页版".encode_utf16()) { *slot = ch; }
+    for (slot, ch) in icon.szInfo.iter_mut().take(255).zip(message.encode_utf16()) { *slot = ch; }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon); }
+}
+fn set_status(hwnd: HWND, message: impl Into<String>) {
+    if let Some(lock) = STATE.get() {
+        if let Ok(mut state) = lock.lock() {
+            state.status = message.into();
+        }
+    }
+    update_fallback(hwnd);
+}
+fn notify_failure(hwnd: HWND, message: impl Into<String>) {
+    let message = message.into();
+    set_status(hwnd, &message);
+    tray_status(hwnd, &message, true);
+    error(&message);
+}
+fn open_current(hwnd: HWND, automatic: bool) {
+    let url = STATE.get().and_then(|lock| {
+        lock.lock().ok().and_then(|state| state.service.as_ref().map(|s| s.url.clone()))
+    });
+    let Some(url) = url else {
+        if !automatic { notify_failure(hwnd, "网页服务未运行，请重启服务并查看日志。"); }
+        return;
+    };
+    match open_browser_with(&url, automatic, suppress_automatic_browser(), health, open_with_shell) {
+        Ok(true) => {
+            set_status(hwnd, format!("已请求默认浏览器打开：{url}"));
+            tray_status(hwnd, "已请求打开网页；双击托盘图标可再次打开。", false);
+        }
+        Ok(false) => {
+            set_status(hwnd, format!("服务已就绪，自动打开已关闭；可手动打开：{url}"));
+            tray_status(hwnd, "服务已就绪；双击托盘图标可打开网页。", false);
+        }
+        Err(message) => {
+            // The service stays available for a manual retry; expose its safe URL
+            // for copying when Windows has no registered browser.
+            notify_failure(hwnd, format!("{message}\n可复制地址手动打开：{url}"));
+        }
     }
 }
 fn fallback_controls(hwnd: HWND, instance: HINSTANCE) {
@@ -334,7 +411,7 @@ fn fallback_controls(hwnd: HWND, instance: HINSTANCE) {
         CreateWindowExW(
             0,
             wide("STATIC").as_ptr(),
-            wide("网页地址：").as_ptr(),
+            wide("轻解 · 网页版").as_ptr(),
             WS_CHILD | WS_VISIBLE,
             16,
             12,
@@ -352,19 +429,19 @@ fn fallback_controls(hwnd: HWND, instance: HINSTANCE) {
             WS_CHILD | WS_VISIBLE,
             16,
             37,
-            390,
-            24,
+            510,
+            58,
             hwnd,
             201usize as _,
             instance,
             std::ptr::null(),
         );
         for (id, text, x, y) in [
-            (MENU_OPEN, "打开网页", 16, 70),
-            (MENU_COPY, "复制地址", 112, 70),
-            (MENU_RESTART, "重启服务", 208, 70),
-            (MENU_LOG, "查看日志", 304, 70),
-            (MENU_EXIT, "退出", 304, 108),
+            (MENU_OPEN, "打开网页", 16, 108),
+            (MENU_COPY, "复制地址", 120, 108),
+            (MENU_RESTART, "重启服务", 224, 108),
+            (MENU_LOG, "查看日志", 328, 108),
+            (MENU_EXIT, "退出", 432, 108),
         ] {
             CreateWindowExW(
                 0,
@@ -373,8 +450,8 @@ fn fallback_controls(hwnd: HWND, instance: HINSTANCE) {
                 WS_CHILD | WS_VISIBLE,
                 x,
                 y,
-                88,
-                30,
+                96,
+                32,
                 hwnd,
                 id as _,
                 instance,
@@ -418,7 +495,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
     match msg {
         TRAY_MESSAGE => {
             if l as u32 == WM_LBUTTONDBLCLK {
-                open_current();
+                open_current(hwnd, false);
             }
             if l as u32 == WM_RBUTTONUP {
                 show_menu(hwnd);
@@ -435,28 +512,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                     .get()
                     .and_then(|lock| lock.lock().ok().map(|mut state| start_service(&mut state)));
                 if let Some(Err(e)) = result {
-                    error(&e);
+                    notify_failure(hwnd, e);
+                } else {
+                    set_status(hwnd, "服务已就绪，可手动打开网页。");
                 }
-                update_fallback(hwnd);
             }
-            if FALLBACK_WINDOW.load(Ordering::Relaxed)
-                && std::env::var_os("QUICKEXTRACT_NO_BROWSER").is_none()
-            {
+            if FALLBACK_WINDOW.load(Ordering::Relaxed) {
                 ShowWindow(hwnd, SW_SHOWNORMAL);
                 SetForegroundWindow(hwnd);
             }
-            open_current();
+            open_current(hwnd, false);
             0
         }
         WM_COMMAND => {
             if let Some(lock) = STATE.get() {
                 match w & 0xffff {
-                    MENU_OPEN => open_current(),
+                    MENU_OPEN => open_current(hwnd, false),
                     MENU_COPY => {
-                        if let Ok(state) = lock.lock() {
-                            if let Some(service) = &state.service {
-                                clipboard(hwnd, &service.url);
+                        let url = lock.lock().ok().and_then(|state| state.service.as_ref().map(|s| s.url.clone()));
+                        if let Some(url) = url {
+                            if clipboard(hwnd, &url) {
+                                set_status(hwnd, format!("已复制网页地址：{url}"));
+                                tray_status(hwnd, "网页地址已复制到剪贴板。", false);
                             }
+                        } else {
+                            notify_failure(hwnd, "网页服务未运行，暂无可复制地址。");
                         }
                     }
                     MENU_RESTART => {
@@ -464,18 +544,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                             stop_service(&mut state);
                             start_service(&mut state)
                         });
-                        update_fallback(hwnd);
                         if let Some(Err(e)) = result {
-                            error(&e);
+                            notify_failure(hwnd, e);
                         } else {
-                            open_current();
+                            open_current(hwnd, false);
                         }
                     }
                     MENU_LOG => {
-                        if let Ok(state) = lock.lock() {
-                            if let Some(service) = &state.service {
-                                open(&service.log.to_string_lossy());
+                        let log = lock.lock().ok().and_then(|state| state.service.as_ref().map(|s| s.log.clone()));
+                        if let Some(log) = log {
+                            match open_with_shell(&log.to_string_lossy()) {
+                                Ok(()) => set_status(hwnd, format!("已请求打开日志：{}", log.display())),
+                                Err(e) => notify_failure(hwnd, format!("{e}\n日志位置：{}", log.display())),
                             }
+                        } else {
+                            notify_failure(hwnd, "网页服务未运行，暂无可用实例日志。");
                         }
                     }
                     MENU_EXIT => {
@@ -505,8 +588,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
                 }
             }
             if exited {
-                update_fallback(hwnd);
-                error("网页服务意外退出；请重新启动。请检查实例日志。");
+                notify_failure(hwnd, "网页服务意外退出；请重新启动。请检查实例日志。");
             }
             0
         }
@@ -527,18 +609,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
         _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
-fn open_current() {
-    if let Some(lock) = STATE.get() {
-        if let Ok(state) = lock.lock() {
-            if let Some(service) = &state.service {
-                open(&service.url);
-            }
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_open_modes_validate_health_and_report_shell_failure() {
+        let url = "http://127.0.0.1:18787";
+        let mut attempts = 0;
+        assert_eq!(open_browser_with(url, true, true, |_| panic!("auto should skip"), |_| panic!("auto should skip")), Ok(false));
+        assert_eq!(open_browser_with(url, true, false, |_| true, |_| { attempts += 1; Ok(()) }), Ok(true));
+        assert_eq!(open_browser_with(url, false, true, |_| true, |_| { attempts += 1; Ok(()) }), Ok(true));
+        assert_eq!(attempts, 2);
+        for invalid in ["https://127.0.0.1:18787", "http://localhost:18787", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:18787/path", "http://127.0.0.1:18787@evil"] {
+            assert!(open_browser_with(invalid, false, false, |_| panic!("invalid url"), |_| panic!("invalid url")).is_err());
+        }
+        let unavailable = open_browser_with(url, false, false, |_| false, |_| panic!("not ready"));
+        assert!(unavailable.unwrap_err().contains("未就绪"));
+        let shell_failure = open_browser_with(url, false, false, |_| true, |_| Err("Windows 错误 1155".into()));
+        assert!(shell_failure.unwrap_err().contains("1155"));
+        assert!(!browser_switch_suppresses(Some("0")));
+        assert!(browser_switch_suppresses(Some("1")));
+        assert!(!browser_switch_suppresses(None));
+    }
 
     #[test]
     fn portable_d_drive_root_and_legacy_layouts() {
@@ -582,7 +675,7 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let mut delivered = false;
             for _ in 0..40 {
-                let existing = FindWindowW(title.as_ptr(), title.as_ptr());
+                let existing = FindWindowW(title.as_ptr(), std::ptr::null());
                 if !existing.is_null() && PostMessageW(existing, REUSE_MESSAGE, 0, 0) != 0 {
                     delivered = true;
                     break;
@@ -611,12 +704,12 @@ fn main() {
         let hwnd = CreateWindowExW(
             0,
             title.as_ptr(),
-            title.as_ptr(),
+            wide("轻解 · 网页版").as_ptr(),
             WS_OVERLAPPEDWINDOW,
             120,
             120,
-            430,
-            200,
+            554,
+            190,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
@@ -631,6 +724,7 @@ fn main() {
             .set(Mutex::new(State {
                 directory,
                 service: None,
+                status: "正在启动网页服务…".to_string(),
             }))
             .ok();
         let mut icon = NOTIFYICONDATAW::default();
@@ -640,15 +734,13 @@ fn main() {
         icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         icon.uCallbackMessage = TRAY_MESSAGE;
         icon.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-        for (i, ch) in "快速解压 · 网页服务".encode_utf16().enumerate() {
+        for (i, ch) in "轻解 · 网页版".encode_utf16().enumerate() {
             icon.szTip[i] = ch;
         }
         if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
             FALLBACK_WINDOW.store(true, Ordering::Relaxed);
             fallback_controls(hwnd, instance);
-            if std::env::var_os("QUICKEXTRACT_NO_BROWSER").is_none() {
-                ShowWindow(hwnd, SW_SHOWNORMAL);
-            }
+            ShowWindow(hwnd, SW_SHOWNORMAL);
         }
         SetTimer(hwnd, TIMER_ID, 1000, None);
         let launched = STATE
@@ -656,11 +748,10 @@ fn main() {
             .and_then(|lock| lock.lock().ok().map(|mut state| start_service(&mut state)));
         match launched {
             Some(Ok(())) => {
-                update_fallback(hwnd);
-                open_current();
+                open_current(hwnd, true);
             }
             Some(Err(e)) => {
-                error(&e);
+                notify_failure(hwnd, e);
                 DestroyWindow(hwnd);
             }
             None => {

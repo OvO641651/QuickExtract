@@ -205,7 +205,7 @@ async function scan(root: FileSystemDirectoryHandle) {
   async function walk(dir: FileSystemDirectoryHandle, parent: string[]) {
     for await (const [name, handle] of children(dir)) {
       // Never descend into hidden, marker or application-owned directories.
-      if (name.startsWith('.') || name === 'node_modules' || name === '解压结果') { ignored.push([...parent, name]); continue; }
+      if (name.startsWith('.') || name === 'node_modules') { ignored.push([...parent, name]); continue; }
       const path = [...parent, name];
       if (files.length + dirs.length >= 100000) throw new Error('目录项目过多，已停止扫描（上限 100000 项）。');
       if (handle.kind === 'directory') { dirs.push(path); await walk(handle as FileSystemDirectoryHandle, path); }

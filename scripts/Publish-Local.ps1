@@ -23,6 +23,9 @@ if (Test-Path -LiteralPath $target) {
     if (-not $node.PSIsContainer -or ($node.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Unsafe installation directory: $target"
     }
+    if ((Get-Acl -LiteralPath $target -ErrorAction Stop).Sddl -match '\(ML;[^)]*;;;LW\)') {
+        throw "Low-integrity target: $target. Use an independent ordinary-user location such as LocalAppData\\QuickExtract\\App; do not change permissions."
+    }
 }
 # The installer validates the package and rolls back managed files on a failed install.
 & (Join-Path $PSScriptRoot 'Build-Release.ps1')
@@ -38,7 +41,7 @@ New-Item -ItemType Directory -Path $workRoot -Force | Out-Null
 $stage = Join-Path $workRoot ('publish-' + [guid]::NewGuid().ToString('N'))
 $buildOutput = Join-Path $stage 'package'
 $unpacked = Join-Path $stage 'unpacked'
-$packageName = 'QuickExtract-0.6.2.zip'
+$packageName = 'QuickExtract-0.6.3.zip'
 $zip = Join-Path $buildOutput $packageName
 $published = $false
 try {
@@ -79,18 +82,7 @@ try {
             throw
         }
         $published = $true
-        # Only lower semantic-version package ZIPs are obsolete; preserve personal and future files.
-        $publishedVersion = [version]'0.6.2'
-        Get-ChildItem -LiteralPath $packages -File -Filter 'QuickExtract-*.zip' |
-            Where-Object {
-                if ($_.Name -cnotmatch '^QuickExtract-(\d+\.\d+\.\d+)\.zip$') { return $false }
-                $candidateVersion = $null
-                return ([version]::TryParse($Matches[1], [ref]$candidateVersion) -and $candidateVersion -lt $publishedVersion)
-            } |
-            ForEach-Object {
-                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
-                catch { Write-Warning "Installed, but could not remove obsolete package $($_.FullName): $($_.Exception.Message)" }
-            }
+        # Preserve older ZIP files in packages: callers may need them for rollback.
         Write-Host "Published $finalZip and installed QuickExtract in $target"
     } finally {
         if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue }

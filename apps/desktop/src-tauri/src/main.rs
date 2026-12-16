@@ -235,7 +235,7 @@ async fn probe_output(payload: Value) -> Result<Value, String> {
                     })
             }));
         if response["ok"] == false && low_integrity {
-            response["deployment_advice"] = json!("低完整性进程写入受阻：请由用户手动部署完整便携包到固定目录（例如 E:\\QuickExtract）后正常启动；不要提权或修改系统安全策略。");
+            response["deployment_advice"] = json!("低完整性进程写入受阻：请由用户手动部署完整便携包到独立的用户安装目录后正常启动；不要提权或修改系统安全策略。");
         }
         Ok(response)
     })
@@ -273,6 +273,8 @@ fn start_task(
         "temp_dir":temp_dir,
         "overwrite":config["overwrite"].as_bool().unwrap_or(false),
         "compact_dirs":config["compact_dirs"].as_bool().unwrap_or(false),
+        "create_result_folder":config["create_result_folder"].as_bool().unwrap_or(false),
+        "direct_output":config["direct_output"].as_bool().unwrap_or(false),
         "media":config["media"].as_str().unwrap_or("image"),
         "keep_other":config["keep_other"].as_bool().unwrap_or(false),
         "delete_source":config["delete_source"].as_bool().unwrap_or(false),
@@ -380,7 +382,7 @@ fn start_task(
             let low_integrity_write = error_code == "LOW_INTEGRITY"
                 || issues.iter().any(|issue| issue["code"] == "LOW_INTEGRITY");
             let deployment_advice = if (!success || failures > 0) && low_integrity_write {
-                Some("程序处于低完整性级别且写入失败：请由用户将完整便携包手动安装到固定目录（例如 E:\\QuickExtract）后正常启动；不要提升权限或修改系统安全策略。")
+                Some("程序处于低完整性级别且写入失败：请由用户将完整便携包手动安装到独立的用户安装目录后正常启动；不要提升权限或修改系统安全策略。")
             } else {
                 None
             };

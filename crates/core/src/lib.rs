@@ -40,6 +40,7 @@ fn issue_message(code: &str) -> &'static str {
         "ACCESS_DENIED" => "无权访问文件或目录",
         "INPUT_NOT_FOUND" => "输入位置不存在，请检查路径或磁盘连接",
         "OUTPUT_NOT_DIRECTORY" => "输出或临时位置不是目录，请重新选择目录",
+        "INDEX_CONFLICT" => "输出位置的解压索引被占用或损坏，请更换目录或手动检查该文件",
         "LOW_INTEGRITY" => "进程完整性级别不足",
         "DISK_FULL" => "磁盘可用空间不足",
         "PATH_TOO_LONG" => "文件路径过长",
@@ -147,6 +148,8 @@ fn seven_zip_error(text: &str, password: bool) -> &'static str {
 }
 
 const RESULT_MARKER: &str = ".quickextract-result";
+const GENERATED_INDEX: &str = ".quickextract-generated-v1";
+const GENERATED_INDEX_HEADER: &str = "quickextract-generated-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Limits {
@@ -197,6 +200,12 @@ pub struct Request {
     pub nested_min_bytes: u64,
     #[serde(default)]
     pub compact_dirs: bool,
+    /// Create a dedicated `解压结果` folder beneath the requested output root.
+    #[serde(default)]
+    pub create_result_folder: bool,
+    /// Write archive contents directly into the selected output instead of a per-archive branch.
+    #[serde(default)]
+    pub direct_output: bool,
     /// If set, unpack temporary files on this volume before committing to output.
     #[serde(default)]
     pub temp_dir: Option<PathBuf>,
@@ -802,7 +811,7 @@ fn is_result_marker_dir(path: &Path) -> bool {
     path.is_dir() && path.join(RESULT_MARKER).is_file()
 }
 
-fn choose_equal_result_root(output_root: &Path) -> PathBuf {
+fn choose_equal_result_root(output_root: &Path) -> Result<PathBuf> {
     for index in 0..1000u32 {
         let name = if index == 0 {
             "解压结果".to_string()
@@ -810,43 +819,107 @@ fn choose_equal_result_root(output_root: &Path) -> PathBuf {
             format!("解压结果_{}", index + 1)
         };
         let candidate = output_root.join(name);
-        if !candidate.exists()
-            || (candidate.is_dir()
-                && (candidate.join(RESULT_MARKER).is_file()
-                    || fs::read_dir(&candidate)
-                        .map(|mut entries| entries.next().is_none())
-                        .unwrap_or(false)))
-        {
-            return candidate;
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(metadata) if metadata.is_dir() && !is_link(&metadata)
+                && candidate.join(RESULT_MARKER).is_file() => return Ok(candidate),
+            Ok(_) => {},
+            Err(error) => return Err(output_io_error("检查结果目录", &candidate, error)),
         }
     }
-    output_root.join("解压结果")
+    Err(anyhow!("cannot allocate result directory"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct GeneratedArchive {
+    path: String,
+    size: u64,
+    crc32: u32,
+}
+
+fn generated_index_path(output: &Path) -> PathBuf {
+    output.join(GENERATED_INDEX)
+}
+
+fn load_generated_index(output: &Path) -> Result<Vec<GeneratedArchive>> {
+    let index = generated_index_path(output);
+    let metadata = match fs::symlink_metadata(&index) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(metadata) => metadata,
+        Err(error) => return Err(output_io_error("检查归档索引", &index, error)),
+    };
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(ExtractError("INDEX_CONFLICT").into());
+    }
+    let bytes = fs::read(&index)?;
+    let Some(json) = bytes.strip_prefix(format!("{GENERATED_INDEX_HEADER}\n").as_bytes()) else {
+        return Err(ExtractError("INDEX_CONFLICT").into());
+    };
+    let records: Vec<GeneratedArchive> = serde_json::from_slice(json)
+        .map_err(|_| ExtractError("INDEX_CONFLICT"))?;
+    for record in &records {
+        let relative = safe_rel(Path::new(&record.path))
+            .map_err(|_| ExtractError("INDEX_CONFLICT"))?;
+        if relative == Path::new(GENERATED_INDEX) || record.path.contains('\\') {
+            return Err(ExtractError("INDEX_CONFLICT").into());
+        }
+    }
+    Ok(records)
+}
+
+fn save_generated_index(output: &Path, records: &[GeneratedArchive]) -> Result<()> {
+    let index = generated_index_path(output);
+    checked_directory(output)?;
+    let existing = fs::symlink_metadata(&index);
+    match existing {
+        Ok(metadata) if !metadata.is_file() || is_link(&metadata) => {
+            return Err(ExtractError("INDEX_CONFLICT").into());
+        }
+        Ok(_) => { load_generated_index(output)?; }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(output_io_error("检查归档索引", &index, error)),
+    }
+    let mut temp = tempfile::Builder::new().prefix(".qe-index-").tempfile_in(output)?;
+    temp.write_all(GENERATED_INDEX_HEADER.as_bytes())?;
+    temp.write_all(b"\n")?;
+    serde_json::to_writer(&mut temp, records)?;
+    temp.as_file().sync_all()?;
+    if index.exists() {
+        temp.persist(&index).map_err(|e| output_io_error("更新归档索引", &index, e.error))?;
+    } else {
+        temp.persist_noclobber(&index).map_err(|e| output_io_error("创建归档索引", &index, e.error))?;
+    }
+    Ok(())
+}
+
+fn generated_archive_matches(path: &Path, record: &GeneratedArchive) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && !is_link(&metadata) && metadata.len() == record.size)
+        && checksum(path).is_ok_and(|signature| signature == (record.size, record.crc32))
 }
 
 fn branch_destination(base: &Path, rel: &Path) -> Result<PathBuf> {
     let desired = base.join(rel);
-    if !desired.exists() || desired.is_dir() {
-        return Ok(desired);
-    }
-    let parent = desired.parent().unwrap_or(base);
-    let name = desired
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| anyhow!("invalid destination name"))?;
+    // Existing user-owned directories must never be reused and marked as results.
+    // A previously marked result branch is safe to reuse for skip/overwrite reruns.
     for index in 0..1000u32 {
-        let suffix = if index == 0 {
-            "_解压结果".to_string()
+        let candidate = if index == 0 {
+            desired.clone()
         } else {
-            format!("_解压结果_{}", index + 1)
+            let parent = desired.parent().unwrap_or(base);
+            let stem = desired.file_name().ok_or_else(|| anyhow!("invalid destination name"))?;
+            let mut name = stem.to_os_string();
+            name.push(if index == 1 { "_解压结果".to_string() } else { format!("_解压结果_{index}") });
+            parent.join(name)
         };
-        let candidate = parent.join(format!("{name}{suffix}"));
-        if !candidate.exists() || candidate.is_dir() {
-            return Ok(candidate);
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(metadata) if metadata.is_dir() && !is_link(&metadata)
+                && candidate.join(RESULT_MARKER).is_file() => return Ok(candidate),
+            Ok(_) => {},
+            Err(error) => return Err(output_io_error("检查归档分支", &candidate, error)),
         }
     }
-    Err(anyhow!(
-        "cannot allocate unique output directory for {name}"
-    ))
+    Err(anyhow!("cannot allocate unique output directory"))
 }
 
 fn find_7zip() -> Option<PathBuf> {
@@ -966,7 +1039,16 @@ fn checksum(path: &Path) -> Result<(u64, u32)> {
 
 /// Commit using a sibling temporary file: cross-volume copying cannot leave a
 /// partial visible target, and the staged source is never removed before success.
-fn commit_file(staged: &Path, out: &Path, overwrite: bool) -> Result<()> {
+fn commit_file(staged: &Path, out: &Path, overwrite: bool, protected: &[PathBuf]) -> Result<()> {
+    // Never replace an input archive, even if overwrite was requested. Resolve aliases
+    // before touching the destination so a same-directory direct extraction is safe.
+    let resolved = resolved_path(out)?;
+    if protected.iter().any(|source| *source == resolved) {
+        return Err(anyhow!("refusing to replace an input archive"));
+    }
+    if out.file_name().is_some_and(|name| name == GENERATED_INDEX || name == RESULT_MARKER) {
+        return Err(anyhow!("refusing to replace an extraction control file"));
+    }
     if let Some(parent) = out.parent() {
         checked_directory(parent)?;
     }
@@ -1056,7 +1138,19 @@ fn process_extracted_file(
     req: &Request,
     depth: u32,
     report: &mut Report,
+    protected: &[PathBuf],
 ) -> Result<()> {
+    let resolved = resolved_path(out)?;
+    if out.file_name().is_some_and(|name| name == GENERATED_INDEX || name == RESULT_MARKER) {
+        return Err(anyhow!("refusing to replace an extraction control file"));
+    }
+    if protected.iter().any(|source| *source == resolved) {
+        if !req.overwrite && fs::symlink_metadata(out).is_ok_and(|meta| meta.is_file() && !is_link(&meta)) {
+            report.skipped += 1;
+            return Ok(());
+        }
+        return Err(anyhow!("refusing to replace an input archive"));
+    }
     let size = fs::metadata(staged)?.len();
     let probe = req.nested_min_bytes == 0 || size >= req.nested_min_bytes;
     let kind = if probe { detect_archive(staged)? } else { None };
@@ -1074,7 +1168,7 @@ fn process_extracted_file(
                 out.display()
             ));
         }
-        extract_archive(staged, out, req, depth + 1, report).map_err(|error| {
+        extract_archive(staged, out, req, depth + 1, report, protected).map_err(|error| {
             if matches!(
                 error_code(&error),
                 "PASSWORD_REQUIRED" | "WRONG_PASSWORD" | "DECRYPTION_FAILED"
@@ -1097,7 +1191,7 @@ fn process_extracted_file(
         if let Some(parent) = out.parent() {
             checked_directory(parent)?;
         }
-        commit_file(staged, out, req.overwrite)?;
+        commit_file(staged, out, req.overwrite, protected)?;
         report.entries += 1;
         report.outputs.push(public_path(out));
     }
@@ -1110,6 +1204,7 @@ fn extract_zip_archive(
     req: &Request,
     depth: u32,
     report: &mut Report,
+    protected: &[PathBuf],
 ) -> Result<()> {
     if depth >= req.limits.max_depth {
         return Err(ExtractError("RESOURCE_LIMIT").into());
@@ -1179,7 +1274,7 @@ fn extract_zip_archive(
         Ok(())
     })();
     // Previously validated entries remain usable even if a later ZIP entry fails.
-    deliver_staged_files(&staged_files, dest, req, depth, report)?;
+    deliver_staged_files(&staged_files, dest, req, depth, report, protected)?;
     extraction
 }
 
@@ -1189,13 +1284,14 @@ fn deliver_staged_files(
     req: &Request,
     depth: u32,
     report: &mut Report,
+    protected: &[PathBuf],
 ) -> Result<()> {
     for (staged, rel) in files {
         let out = dest.join(rel);
         if let Some(parent) = out.parent() {
             checked_directory(parent)?;
         }
-        process_extracted_file(staged, &out, req, depth, report)?;
+        process_extracted_file(staged, &out, req, depth, report, protected)?;
     }
     Ok(())
 }
@@ -1206,6 +1302,7 @@ fn extract_7zip_archive(
     req: &Request,
     depth: u32,
     report: &mut Report,
+    protected: &[PathBuf],
 ) -> Result<()> {
     if depth >= req.limits.max_depth {
         return Err(ExtractError("RESOURCE_LIMIT").into());
@@ -1331,7 +1428,7 @@ fn extract_7zip_archive(
             }
         }
     }
-    deliver_staged_files(&staged_files, dest, req, depth, report)?;
+    deliver_staged_files(&staged_files, dest, req, depth, report, protected)?;
     Ok(())
 }
 
@@ -1340,6 +1437,7 @@ fn extract_compact_archive(
     dest: &Path,
     req: &Request,
     report: &mut Report,
+    protected: &[PathBuf],
 ) -> Result<()> {
     let base = dest
         .parent()
@@ -1352,7 +1450,7 @@ fn extract_compact_archive(
         entries: report.entries,
         ..Default::default()
     };
-    let extraction = extract_archive(src, &stage_dest, req, 0, &mut staged_report);
+    let extraction = extract_archive(src, &stage_dest, req, 0, &mut staged_report, protected);
     let files: Vec<PathBuf> = staged_report
         .outputs
         .iter()
@@ -1392,7 +1490,7 @@ fn extract_compact_archive(
         moves.push((source, output));
     }
     for (source, output) in moves {
-        commit_file(&source, &output, req.overwrite)?;
+        commit_file(&source, &output, req.overwrite, protected)?;
         report.outputs.push(public_path(&output));
         report.entries += 1;
     }
@@ -1414,13 +1512,14 @@ fn extract_archive(
     req: &Request,
     depth: u32,
     report: &mut Report,
+    protected: &[PathBuf],
 ) -> Result<()> {
     let kind = detect_archive(src)?
         .ok_or_else(|| anyhow!("not a supported archive: {}", src.display()))?;
     match kind {
-        ArchiveKind::Zip => extract_zip_archive(src, dest, req, depth, report),
+        ArchiveKind::Zip => extract_zip_archive(src, dest, req, depth, report, protected),
         ArchiveKind::SevenZip | ArchiveKind::Rar => {
-            extract_7zip_archive(src, dest, req, depth, report)
+            extract_7zip_archive(src, dest, req, depth, report, protected)
         }
     }
 }
@@ -1447,17 +1546,21 @@ fn extract_inner(req: &Request) -> Result<Report> {
     if output_absolute.is_file() {
         return Err(anyhow!("output must be a directory"));
     }
-    let equal_paths = input_canonical == output_absolute;
-    let output_inside_input = output_absolute.starts_with(&input_canonical);
-    // Select the result path without writing: an empty input must not create
-    // directories or markers, especially when input and output are identical.
-    let result_root = if equal_paths {
-        choose_equal_result_root(&output_absolute)
+    let output_inside_input = input_canonical.is_dir() && output_absolute.starts_with(&input_canonical);
+    // Only an explicit choice creates an outer result folder. Never mark the
+    // requested output root or adopt a pre-existing unmarked user folder.
+    let result_root = if req.create_result_folder {
+        choose_equal_result_root(&output_absolute)?
     } else {
         output_absolute.clone()
     };
     let input_is_dir = input_canonical.is_dir();
-    let skip_result_root = if output_inside_input {
+    let generated = if input_is_dir && output_inside_input && req.direct_output && result_root.is_dir() {
+        load_generated_index(&result_root)?
+    } else {
+        Vec::new()
+    };
+    let skip_result_root = if output_inside_input && result_root != input_canonical && is_result_marker_dir(&result_root) {
         Some(result_root.clone())
     } else {
         None
@@ -1484,6 +1587,13 @@ fn extract_inner(req: &Request) -> Result<Report> {
                 continue;
             }
             if metadata.is_file() && detect_archive(path)?.is_some() {
+                if generated.iter().any(|record| {
+                    path.strip_prefix(&result_root).ok().is_some_and(|rel| {
+                        public_path(rel).replace('\\', "/") == record.path && generated_archive_matches(path, record)
+                    })
+                }) {
+                    continue;
+                }
                 found.push(path.to_path_buf());
             }
         }
@@ -1509,7 +1619,8 @@ fn extract_inner(req: &Request) -> Result<Report> {
             checked_directory(&output_absolute).with_context(|| {
                 format!("prepare output directory {}", output_absolute.display())
             })?;
-            if equal_paths {
+            if req.create_result_folder {
+                // The selected folder is new or already ours; never mark a user folder.
                 checked_directory(&result_root).with_context(|| {
                     format!("prepare result directory {}", result_root.display())
                 })?;
@@ -1546,7 +1657,9 @@ fn extract_inner(req: &Request) -> Result<Report> {
             return Ok(report);
         }
     }
+    let protected: Vec<PathBuf> = sources.iter().map(|source| resolved_path(source)).collect::<Result<_>>()?;
     let mut sources_to_delete = Vec::new();
+    let mut generated_records = generated;
     for src in sources {
         let rel = if input_is_dir {
             src.strip_prefix(&input_canonical)
@@ -1557,8 +1670,18 @@ fn extract_inner(req: &Request) -> Result<Report> {
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow!("invalid source"))?
         };
-        let dest = branch_destination(&result_root, &rel)?;
-        if output_inside_input && !equal_paths {
+        let dest = if req.direct_output {
+            result_root.clone()
+        } else {
+            let parent = rel.parent().unwrap_or(Path::new(""));
+            let stem = rel.file_stem().ok_or_else(|| anyhow!("invalid source name"))?;
+            branch_destination(&result_root, &parent.join(stem))?
+        };
+        // A source at a destination path must never turn into an output directory.
+        if protected.iter().any(|source| *source == resolved_path(&dest).unwrap_or_default()) {
+            return Err(anyhow!("refusing to replace an input archive with a directory"));
+        }
+        if !req.direct_output {
             checked_directory(&dest)?;
             create_result_marker(&dest)?;
         }
@@ -1568,25 +1691,46 @@ fn extract_inner(req: &Request) -> Result<Report> {
         let skipped_before = report.skipped;
         let outputs_before = report.outputs.len();
         let operation = if req.compact_dirs {
-            extract_compact_archive(&src, &dest, req, &mut report)
+            extract_compact_archive(&src, &dest, req, &mut report, &protected)
         } else {
-            extract_archive(&src, &dest, req, 0, &mut report)
+            extract_archive(&src, &dest, req, 0, &mut report, &protected)
         };
+        // A later entry may fail after earlier files were safely published.
+        // Still index any archive that actually landed, so reruns cannot mistake
+        // such a partial result for a new source.
+        // Record only real newly committed archive outputs, never a skipped or
+        // previously existing file. A changed output no longer matches on rerun.
+        if input_is_dir && output_inside_input && req.direct_output {
+            let mut changed = false;
+            for name in &report.outputs[outputs_before..] {
+                let path = resolved_path(Path::new(name))?;
+                if let Ok(rel) = path.strip_prefix(&result_root) {
+                    if detect_archive(&path)?.is_some() {
+                        let (size, crc32) = checksum(&path)?;
+                        let key = public_path(rel).replace('\\', "/");
+                        generated_records.retain(|item| item.path != key);
+                        generated_records.push(GeneratedArchive { path: key, size, crc32 });
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Err(error) = save_generated_index(&result_root, &generated_records) {
+                    report.failures += 1;
+                    let code = error_code(&error);
+                    report.issues.push(Issue {
+                        source: public_path(&rel), code: code.into(),
+                        message: issue_message(code).into(), stage: "extract".into(),
+                    });
+                    continue;
+                }
+            }
+        }
         if let Err(error) = operation {
             let code = error_code(&error);
             report.failures += 1;
-            let source = src
-                .strip_prefix(&input_canonical)
-                .ok()
-                .filter(|_| input_is_dir)
-                .map(public_path)
-                .unwrap_or_else(|| {
-                    src.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                });
             report.issues.push(Issue {
-                source,
+                source: public_path(&rel),
                 code: code.into(),
                 message: issue_message(code).into(),
                 stage: "extract".into(),
@@ -1702,6 +1846,8 @@ mod tests {
             engine: Some("auto".into()),
             nested_min_bytes: 0,
             compact_dirs: false,
+            create_result_folder: false,
+            direct_output: false,
             temp_dir: None,
         }
     }
@@ -1793,10 +1939,11 @@ mod tests {
             .unwrap();
         zip.write_all(b"new payload").unwrap();
         zip.finish().unwrap();
-        fs::create_dir_all(output.join("archive.zip")).unwrap();
-        let target = output.join("archive.zip/note.txt");
+        fs::create_dir_all(&output).unwrap();
+        let target = output.join("note.txt");
         fs::write(&target, b"original payload").unwrap();
         let mut req = request(&source, &output);
+        req.direct_output = true;
         req.temp_dir = Some(scratch.clone());
         let skipped = extract(&req).unwrap();
         assert_eq!(skipped.skipped, 1);
@@ -1829,6 +1976,129 @@ mod tests {
         let report = extract(&request(&input, &output)).unwrap();
         assert_eq!(report.outcome, "no_archives");
         assert!(!output.exists());
+    }
+
+    fn write_test_archive(path: &Path, name: &str, content: &[u8]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(content).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn four_output_modes_keep_archive_names_and_user_directories_safe() {
+        for same in [false, true] {
+            for direct in [false, true] {
+                for outer in [false, true] {
+                    let root = tempfile::tempdir().unwrap();
+                    let input = root.path().join("input");
+                    fs::create_dir(&input).unwrap();
+                    let archive = input.join("A.zip");
+                    write_test_archive(&archive, "image.png", b"GIF89a-payload");
+                    let output = if same { input.clone() } else { root.path().join("output") };
+                    let mut req = request(&input, &output);
+                    req.direct_output = direct;
+                    req.create_result_folder = outer;
+                    let report = extract(&req).unwrap();
+                    assert_eq!(report.outcome, "completed", "same={same} direct={direct} outer={outer}: {report:?}");
+                    let base = if outer { output.join("解压结果") } else { output.clone() };
+                    let target = if direct { base.join("image.png") } else { base.join("A/image.png") };
+                    assert_eq!(fs::read(&target).unwrap(), b"GIF89a-payload");
+                    assert_eq!(archive_kind_from_head(&fs::read(&archive).unwrap()), Some(ArchiveKind::Zip));
+                    if !outer { assert!(!output.join("解压结果").exists()); }
+                    if same { assert!(!output.join(RESULT_MARKER).exists()); }
+                    let again = extract(&req).unwrap();
+                    assert_eq!(again.source_count, 1, "same={same} direct={direct} outer={outer}: {again:?}");
+                    assert!(again.outputs.is_empty(), "{again:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_same_directory_index_excludes_only_matching_generated_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let original = dir.join("A.zip");
+        let mut inner = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut inner);
+            zip.start_file("image.png", SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"GIF89a-payload").unwrap();
+            zip.finish().unwrap();
+        }
+        write_test_archive(&original, "inner.zip", inner.get_ref());
+        let mut req = request(dir, dir);
+        req.direct_output = true;
+        req.nested_min_bytes = 1024 * 1024;
+        let first = extract(&req).unwrap();
+        assert_eq!(first.outcome, "completed", "{first:?}");
+        assert!(dir.join("inner.zip").is_file());
+        assert!(dir.join(GENERATED_INDEX).is_file());
+        let second = extract(&req).unwrap();
+        assert_eq!(second.source_count, 1, "{second:?}");
+        assert_eq!(second.skipped, 1);
+        write_test_archive(&dir.join("inner.zip"), "changed.txt", b"changed");
+        let replacement = fs::read(dir.join("inner.zip")).unwrap();
+        let third = extract(&req).unwrap();
+        assert_eq!(third.source_count, 2, "{third:?}");
+        assert_eq!(third.outcome, "completed", "{third:?}");
+        assert_eq!(third.skipped, 1, "{third:?}");
+        assert_eq!(fs::read(dir.join("inner.zip")).unwrap(), replacement);
+        assert_eq!(fs::read(dir.join("changed.txt")).unwrap(), b"changed");
+        let explicit = extract(&request(&dir.join("inner.zip"), &dir.join("elsewhere"))).unwrap();
+        assert_eq!(explicit.source_count, 1);
+    }
+
+    #[test]
+    fn direct_overwrite_never_replaces_an_input_archive_or_deletes_source() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let source = dir.join("A.zip");
+        write_test_archive(&source, "A.zip", b"not an archive");
+        let original = fs::read(&source).unwrap();
+        let mut req = request(dir, dir);
+        req.direct_output = true;
+        req.overwrite = true;
+        req.delete_source = true;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "failed", "{report:?}");
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(report.outputs.len(), 0);
+        assert!(!dir.join(GENERATED_INDEX).exists());
+    }
+
+    #[test]
+    fn direct_index_name_conflict_does_not_modify_user_file_or_delete_source() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let source = dir.join("A.zip");
+        write_test_archive(&source, "inner.zip", b"plain");
+        let original = fs::read(&source).unwrap();
+        fs::write(dir.join(GENERATED_INDEX), b"owned by user").unwrap();
+        let mut req = request(dir, dir);
+        req.direct_output = true;
+        req.delete_source = true;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "failed", "{report:?}");
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(dir.join(GENERATED_INDEX)).unwrap(), b"owned by user");
+        assert!(!dir.join("inner.zip").exists());
+    }
+
+    #[test]
+    fn existing_user_branch_is_not_adopted_or_marked() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("A.zip");
+        let output = root.path().join("output");
+        write_test_archive(&input, "image.png", b"GIF89a-test");
+        fs::create_dir_all(output.join("A")).unwrap();
+        fs::write(output.join("A/keep.txt"), b"untouched").unwrap();
+        let report = extract(&request(&input, &output)).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert!(!output.join("A/.quickextract-result").exists());
+        assert_eq!(fs::read(output.join("A/keep.txt")).unwrap(), b"untouched");
+        assert_eq!(fs::read(output.join("A_解压结果/image.png")).unwrap(), b"GIF89a-test");
     }
 
     #[test]
@@ -1915,8 +2185,8 @@ mod tests {
         config.keep_other = false;
         let report = extract(&config).unwrap();
         assert_eq!(report.outputs.len(), 1);
-        assert!(output.join("disguised.mp4/nested/picture.mp4").is_file());
-        assert!(!output.join("disguised.mp4/photo.jpg").exists());
+        assert!(output.join("disguised/nested/picture.mp4").is_file());
+        assert!(!output.join("disguised/photo.jpg").exists());
     }
 
     #[test]
@@ -1940,13 +2210,13 @@ mod tests {
         let report = extract(&config).unwrap();
         assert_eq!(report.skipped, 1);
         assert_eq!(
-            fs::read(output.join("outer.png/first.png")).unwrap(),
+            fs::read(output.join("outer/first.png")).unwrap(),
             b"first value"
         );
         config.overwrite = true;
         extract(&config).unwrap();
         assert_eq!(
-            fs::read(output.join("outer.png/first.png")).unwrap(),
+            fs::read(output.join("outer/first.png")).unwrap(),
             b"replacement"
         );
     }
@@ -1967,7 +2237,7 @@ mod tests {
         config.delete_source = true;
         let report = extract(&config).unwrap();
         assert_eq!(report.outputs.len(), 1);
-        assert!(output.join("source.123/note.txt").is_file());
+        assert!(output.join("source/note.txt").is_file());
         assert!(!archive.exists());
     }
 
@@ -1984,11 +2254,11 @@ mod tests {
         zip.finish().unwrap();
         let config = request(&input, &input);
         let report = extract(&config).unwrap();
-        assert!(report.result_root.ends_with("解压结果"));
+        assert_eq!(report.result_root, public_path(&resolved_path(&input).unwrap()));
         assert!(report
             .result_root
             .starts_with(input.to_string_lossy().as_ref()));
-        assert!(input.join("解压结果/outer.zip/image.png").is_file());
+        assert!(input.join("outer/image.png").is_file());
         assert!(archive.is_file());
         // Second run must not re-process the generated result directory.
         let second = extract(&config).unwrap();
@@ -2067,7 +2337,7 @@ mod tests {
         assert_eq!(report.outcome, "completed");
         assert_eq!(report.outputs.len(), 1);
         assert_eq!(
-            fs::read(temp.path().join("output/clip.zip/hello.txt")).unwrap(),
+            fs::read(temp.path().join("output/clip/hello.txt")).unwrap(),
             b"archive payload"
         );
         assert!(!report.password_verified);
@@ -2106,7 +2376,7 @@ mod tests {
         let report = extract(&config).unwrap();
         assert!(report.password_verified);
         assert_eq!(
-            fs::read(temp.path().join("result/video.zip/secret.txt")).unwrap(),
+            fs::read(temp.path().join("result/video/secret.txt")).unwrap(),
             b"secret payload"
         );
     }
@@ -2125,7 +2395,7 @@ mod tests {
         config.compact_dirs = true;
         let report = extract(&config).unwrap();
         assert_eq!(report.outcome, "completed");
-        assert!(output.join("outer.zip/image.png").is_file());
+        assert!(output.join("outer/image.png").is_file());
         let second = extract(&config).unwrap();
         assert_eq!(second.outcome, "skipped");
         assert!(second.outputs.is_empty());

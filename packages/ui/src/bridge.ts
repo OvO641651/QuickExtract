@@ -7,6 +7,7 @@ export interface TaskConfig {
   overwrite: boolean; delete_source: boolean; media_only: boolean; engine: string;
   media: 'all' | 'image' | 'video'; max_depth: number; max_files: number; max_bytes: number;
   nested_min_bytes: number; compact_dirs: boolean;
+  create_result_folder: boolean; direct_output: boolean;
   temp_mode: 'auto' | 'app' | 'output' | 'custom'; temp_dir: string;
 }
 export interface TaskIssue { source?: string; code?: string; message?: string; stage?: string }

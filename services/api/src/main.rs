@@ -76,6 +76,10 @@ struct Config {
     #[serde(default)]
     compact_dirs: bool,
     #[serde(default)]
+    create_result_folder: bool,
+    #[serde(default)]
+    direct_output: bool,
+    #[serde(default)]
     organize: Option<Organize>,
 }
 #[derive(Deserialize)]
@@ -143,6 +147,7 @@ fn safe_issue_code(code: &str) -> bool {
             | "ACCESS_DENIED"
             | "INPUT_NOT_FOUND"
             | "OUTPUT_NOT_DIRECTORY"
+            | "INDEX_CONFLICT"
             | "LOW_INTEGRITY"
             | "DISK_FULL"
             | "PATH_TOO_LONG"
@@ -163,6 +168,7 @@ fn safe_issue_message(code: &str) -> &'static str {
         "ACCESS_DENIED" => "无权访问文件或目录",
         "INPUT_NOT_FOUND" => "输入位置不存在，请检查路径或磁盘连接",
         "OUTPUT_NOT_DIRECTORY" => "输出或临时位置不是目录，请重新选择目录",
+        "INDEX_CONFLICT" => "输出位置的解压索引被占用或损坏，请更换目录或手动检查该文件",
         "LOW_INTEGRITY" => "进程处于低完整性级别，请选择独立的可写输出目录",
         "DISK_FULL" => "磁盘可用空间不足",
         "PATH_TOO_LONG" => "文件路径过长",
@@ -470,7 +476,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         )
             .into_response();
     }
-    let msg = json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"delete_source":false,"engine":"auto"});
+    let msg = json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"});
     let mut child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

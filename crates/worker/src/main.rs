@@ -197,7 +197,7 @@ fn normalize_worker_report(mut report: Report) -> Report {
             .iter()
             .any(|issue| issue.stage == "probe" && issue.code == "ACCESS_DENIED")
     {
-        let warning = "进程处于低完整性级别，无法写入该目录，请选择独立的可写输出目录";
+        let warning = "进程处于低完整性级别，无法写入该目录。请退出当前程序，在正常权限的 PowerShell 中将便携包独立安装到用户 LocalAppData\\QuickExtract\\App（不要直接搬移低完整性 EXE 或修改系统权限），再从新目录启动并选择可写输出目录";
         report.error_code = Some("LOW_INTEGRITY".into());
         report.message = warning.into();
         for issue in &mut report.issues {
@@ -254,7 +254,7 @@ fn main() {
                 let mut diagnostic = probe_output_diagnostic(&output);
                 let token = token_step();
                 if !diagnostic.ok && token.detail.contains("完整性=低完整性") {
-                    let warning = "程序处于低完整性级别，Windows 可能阻止向此目录写入，请使用正常安装目录中的发行版";
+                    let warning = "程序处于低完整性级别，Windows 可能阻止写入。请退出当前程序，在正常权限的 PowerShell 中将便携包独立安装到用户 LocalAppData\\QuickExtract\\App（不要搬移低完整性 EXE 或修改系统权限），从新目录启动后重新检测输出目录";
                     diagnostic.error = Some(format!(
                         "{}；{warning}",
                         diagnostic.error.unwrap_or_default()
