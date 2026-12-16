@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readdir, rm, readFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, rm, readFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -9,7 +9,11 @@ const password = process.env.QUICKEXTRACT_SAMPLE_PASSWORD;
 assert(password, 'Set QUICKEXTRACT_SAMPLE_PASSWORD');
 const executable = resolve(process.argv[2] || 'release/QuickExtract/QuickExtract.exe');
 const scratch = await mkdtemp(resolve('.build-tools/temp/desktop-'));
+const input = join(scratch, 'input');
 const output = join(scratch, 'output');
+await mkdir(join(input, '123'), { recursive: true });
+await cp(resolve('docs/docs.zi删.png'), join(input, 'docs.zi删.png'));
+await cp(resolve('docs/123/1.zi1'), join(input, '123', '1.zi1'));
 const port = 19309;
 const app = spawn(executable, [], { env: { ...process.env, QUICKEXTRACT_SAMPLE_PASSWORD: '', WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1` } });
 let socket;
@@ -49,7 +53,7 @@ try {
     return result.result.value;
   }
   await until(() => evaluate(`Boolean(document.querySelector('#input-dir') && document.querySelector('#output-dir') && document.querySelector('#password'))`));
-  for (const [field, value] of Object.entries({ 'input-dir': resolve('docs'), 'output-dir': output, password })) {
+  for (const [field, value] of Object.entries({ 'input-dir': input, 'output-dir': output, password })) {
     await evaluate(`(() => { const el = document.getElementById(${JSON.stringify(field)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', {bubbles:true})); })()`);
   }
   await evaluate(`document.querySelector('.start-button').click()`);

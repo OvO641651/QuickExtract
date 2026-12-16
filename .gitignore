@@ -10,6 +10,7 @@
 /release/**/runtime/
 /release/**/scratch/
 /output/
+/docs/新建文件夹/
 /Start-Desktop.exe
 /Start-Web.exe
 *.log

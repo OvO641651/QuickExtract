@@ -67,6 +67,8 @@ struct Config {
     media: String,
     #[serde(default = "default_true")]
     keep_other: bool,
+    #[serde(default)]
+    nested_min_bytes: u64,
 }
 #[derive(Deserialize, Serialize, Default)]
 struct Limits {
@@ -191,7 +193,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         let _ = fs::remove_dir_all(&dir).await;
         return bad(StatusCode::BAD_REQUEST, "invalid paths/files/limits");
     };
-    let msg = json!({"id":id,"input":input,"output":output,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"delete_source":false,"engine":"auto"});
+    let msg = json!({"id":id,"input":input,"output":output,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"delete_source":false,"engine":"auto"});
     let mut child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

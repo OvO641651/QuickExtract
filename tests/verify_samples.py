@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,10 +25,15 @@ def main():
         raise SystemExit(f'Worker missing: {worker}')
     scratch = ROOT / '.build-tools/temp'
     scratch.mkdir(parents=True, exist_ok=True)
-    input_path = ROOT / 'docs'
-    originals = {p: digest(p) for p in input_path.rglob('*') if p.is_file()}
+    sources = [ROOT / 'docs' / 'docs.zi删.png', ROOT / 'docs' / '123' / '1.zi1']
+    originals = {p: digest(p) for p in sources}
     password = os.environ.get('QUICKEXTRACT_SAMPLE_PASSWORD') or getpass.getpass('Sample password: ')
     with tempfile.TemporaryDirectory(prefix='sample-', dir=scratch) as directory:
+        input_path = Path(directory) / 'input'
+        for source in sources:
+            destination = input_path / source.relative_to(ROOT / 'docs')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
         output = Path(directory) / 'output'
         request = {
             'id': 'sample-verification', 'input': str(input_path), 'output': str(output),

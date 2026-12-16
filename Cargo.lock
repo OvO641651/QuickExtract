@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -441,14 +441,14 @@ dependencies = [
 
 [[package]]
 name = "quickextract-launcher"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "quickextract-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "quickextract-core",

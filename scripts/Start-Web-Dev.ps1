@@ -17,6 +17,7 @@ try {
     $env:QUICKEXTRACT_WORKER = Join-Path $projectRoot 'target\debug\quickextract-worker.exe'
     $env:QUICKEXTRACT_SCRATCH = Join-Path $projectRoot 'target\debug\scratch'
     $env:QUICKEXTRACT_NO_BROWSER = '1'
+    $env:QUICKEXTRACT_7ZIP = Join-Path $projectRoot 'third_party\7zip\7z.exe'
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = Join-Path $projectRoot 'target\debug\quickextract-api.exe'
     $info.WorkingDirectory = $projectRoot

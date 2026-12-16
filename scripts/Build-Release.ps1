@@ -54,6 +54,12 @@ try {
     Copy-Item -Path 'apps/web/dist/*' -Destination (Join-Path $webDirectory 'web') -Recurse -Force
     Copy-Item -LiteralPath 'scripts/Start-Web-Release.ps1' -Destination $webDirectory -Force
     Copy-Item -LiteralPath 'scripts/Start-Web-Release.bat' -Destination $webDirectory -Force
+    foreach ($directory in @($desktopDirectory, $webDirectory)) {
+        $zipDirectory = Join-Path $directory '7zip'
+        if (Test-Path -LiteralPath $zipDirectory) { Remove-Item -LiteralPath $zipDirectory -Recurse -Force }
+        New-Item -ItemType Directory -Path $zipDirectory -Force | Out-Null
+        Copy-Item -Path 'third_party/7zip/*' -Destination $zipDirectory -Recurse -Force
+    }
     Get-FileHash -Algorithm SHA256 (Join-Path $desktopDirectory '*.exe'), (Join-Path $webDirectory '*.exe') | Format-Table -AutoSize
 }
 finally { Pop-Location }

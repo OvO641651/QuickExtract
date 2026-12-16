@@ -6,6 +6,7 @@ export interface TaskConfig {
   input_dir: string; output_dir: string; password: string;
   overwrite: boolean; delete_source: boolean; media_only: boolean; engine: string;
   media: 'all' | 'image' | 'video'; max_depth: number; max_files: number; max_bytes: number;
+  nested_min_bytes: number;
 }
 export interface TaskSnapshot {
   id: string; status: string; progress?: number; message?: string;

@@ -38,10 +38,12 @@ release/             可直接运行的发布物
 
 ## 当前支持范围和限制
 
-- **已实现并验证：ZIP（含 WinZip AES 加密 ZIP）**。样本 `.zi删.png`、`.zi`、`.zi1`、`.zi删.mp4` 都能按实际归档结构识别并递归处理。
-- 媒体按内容签名识别后筛选；输出保留原始文件名和后缀。视频仅做常见容器签名判断，未验证视频轨。
-- **未集成 360、7-Zip、RAR、7z 外部引擎。** 实测 `360zip.exe -X` 能解出未加密样本，但进程写完后不退出，也没有可验证的无人值守密码参数；为避免挂起和弹窗，自动模式使用 Rust 内置 ZIP/AES 引擎，界面不再提供会失败的 360/7-Zip 选项。后续补齐多格式需增加能力矩阵、超时和结果校验。
+- **已实现并验证：ZIP（含 WinZip AES 加密 ZIP）、7z、RAR。** ZIP 使用 Rust 内置引擎；7z/RAR 使用随项目/发布目录附带的 7-Zip 26.06 引擎（`third_party/7zip`）。样本 `.zi删.png`、`.zi`、`.zi1`、`.zi删.mp4` 以及 210MB 的嵌套 7z 样例均已实测。
+- 媒体按内容签名识别后筛选；输出保留原始文件名和后缀。普通 TXT 等非媒体说明文件在只保留图片/视频时会被跳过，不会当作压缩包继续递归。视频仅做常见容器签名判断，未验证视频轨。
+- 支持可选“内层归档阈值（MB）”：默认 0 关闭；开启后，小于阈值的压缩包内层文件不再尝试继续解压，直接作为最终结果。顶层源归档不受阈值影响。
+- 输入目录和输出目录现在可以相同或重叠；输入等于输出时自动写入 `解压结果` 子目录，生成的输出目录带 `.quickextract-result` 标记，后续扫描不会把结果再次当作输入。
 - 网页服务为内存任务表，重启后历史清空；启动清理旧临时目录，成功任务打包结果 ZIP 后删除输入和中间输出；上传上限 2 GiB、并发 4。未实现持久任务、断点续传、多用户认证、病毒扫描、公网部署。
+- 360 自动化引擎存在进程不退出、密码参数不可靠的问题；当前 7z/RAR 统一由随包 7-Zip 处理。
 
 ## 验收
 
@@ -49,8 +51,10 @@ release/             可直接运行的发布物
 . .\scripts\Enter-BuildEnvironment.ps1
 cargo test -p quickextract-core
 
-$env:QUICKEXTRACT_SAMPLE_PASSWORD='<样例密码>'
+$env:QUICKEXTRACT_SAMPLE_PASSWORD='<原 ZIP 样例密码>'
+$env:QUICKEXTRACT_7Z_SAMPLE_PASSWORD='<7z 样例密码>'
 python tests/verify_samples.py release/QuickExtract/quickextract-worker.exe
+python tests/verify_7z_sample.py release/QuickExtract/quickextract-worker.exe
 node tests/desktop-smoke.mjs release/QuickExtract/QuickExtract.exe
 node tests/web-smoke.mjs
 ```
@@ -63,7 +67,9 @@ docs.zi删.png/123.zi删.mp4/123.jpg
 123/1.zi1/1.zip.123/1.jpg
 ```
 
-桌面 EXE 通过 `desktop-smoke.mjs` 真实启动 WebView、填写路径与密码并点击开始；网页服务通过 `web-smoke.mjs` 上传、轮询并下载结果 ZIP。Rust 核心测试覆盖路径穿越、内容媒体识别、冲突跳过/覆盖、输出目录约束、内层失败不删除源归档。样例中没有真实视频，`.mp4` 成员本身是中间 ZIP。
+桌面 EXE 通过 `desktop-smoke.mjs` 真实启动 WebView、填写路径与密码并点击开始；网页服务通过 `web-smoke.mjs` 上传、轮询并下载结果 ZIP。Rust 核心测试覆盖路径穿越、归档魔数识别、内容媒体识别、冲突跳过/覆盖、输入输出路径重叠、内层阈值、内层失败不删除源归档。
+
+7z 样例（本地 `docs/新建文件夹/20261213-132553(1).7z`，不纳入 Git）实测：1 个源 7z → 内层 7z → ZIP，共 3 个归档节点，输出 200 张图片，跳过 4 个说明 TXT，引擎 `rust-zip+7zip`；核心解压耗时约 2 秒。样例中没有真实视频，`.mp4` 成员本身是中间 ZIP。
 
 ## 构建
 
@@ -87,4 +93,4 @@ docs.zi删.png/123.zi删.mp4/123.jpg
 
 以后每次完成代码、文档或功能更新，都要提交并推送到该仓库备份；调试阶段可用 `.bat` 做 debug 构建，需求完成后再执行 `scripts/Build-Release.ps1` 并提交。不要提交 `.dsh-meow/`、`.build-tools/`、`node_modules/`、`target/`、`release/`、根目录 EXE、运行 profile、日志或任何密码/私钥/令牌。发布物使用 GitHub Releases 或本地发布目录管理。
 
-技术背景见 [v0.3 方案](design/快速解压软件技术方案-v0.3.md)。
+技术背景见 [v0.4 问题诊断与技术方案](design/问题诊断与技术方案-v0.4.md) 和 [v0.3 方案](design/快速解压软件技术方案-v0.3.md)。

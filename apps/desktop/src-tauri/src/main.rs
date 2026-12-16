@@ -74,6 +74,7 @@ fn start_task(config: Value, tasks: State<'_, Tasks>) -> Result<Value, String> {
         "keep_other":config["keep_other"].as_bool().unwrap_or(false),
         "delete_source":config["delete_source"].as_bool().unwrap_or(false),
         "engine":config["engine"].as_str().unwrap_or("auto"),
+        "nested_min_bytes":config["nested_min_bytes"].as_u64().unwrap_or(0),
         "limits": {
             "max_bytes":config["limits"]["max_bytes"].as_u64().unwrap_or(40 * 1024 * 1024 * 1024),
             "max_entries":config["limits"]["max_entries"].as_u64().unwrap_or(20_000),

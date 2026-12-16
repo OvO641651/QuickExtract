@@ -8,6 +8,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Worker build failed ($LASTEXITCODE)" }
     cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw "Desktop build failed ($LASTEXITCODE)" }
+    $env:QUICKEXTRACT_7ZIP = Join-Path $projectRoot 'third_party\7zip\7z.exe'
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = Join-Path $projectRoot 'target\debug\quickextract-desktop.exe'
     $info.WorkingDirectory = $projectRoot
