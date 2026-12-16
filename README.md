@@ -20,13 +20,13 @@
 
 ## 0.6.2 便携布局与本地部署（Windows）
 
-先在工作区完成正式发布构建和白名单打包。正式目录下源码工作区为 `E:\QuickExtract\workspace`，便携 ZIP 位于部署根目录下的 `E:\QuickExtract\packages\QuickExtract-0.6.2.zip`；ZIP 根就是可部署文件布局。测试脚本只读 ZIP，不会写入部署目标：
+正式目录下源码工作区为 `E:\QuickExtract\workspace`，已发布的便携 ZIP 位于部署根目录下的 `E:\QuickExtract\packages\QuickExtract-0.6.2.zip`；ZIP 根就是可部署文件布局。验证已有 ZIP 只读包并在工作区临时目录隔离运行，不会写入部署目标：
 
 ```powershell
-.\scripts\Build-Release.ps1
-.\scripts\New-PortablePackage.ps1
 .\tests\portable-layout.ps1 -Package 'E:\QuickExtract\packages\QuickExtract-0.6.2.zip'
 ```
+
+发布构建须经用户确认后执行 `scripts/Publish-Local.ps1`；它会在工作区内构建，并在部署根生成 ZIP 和更新程序，不是只读验证命令。仅打包工作区的现有 release 产物可调用 `scripts/New-PortablePackage.ps1`（默认输出在工作区 `release/packages`），需明确区分临时输出与正式发布位置。
 
 部署目录例如 `E:\QuickExtract`（正式源码工作区为 `E:\QuickExtract\workspace`）；两种入口都在部署根目录。便携包内约定如下：
 
@@ -55,7 +55,7 @@ E:\QuickExtract\
 
 白名单清单仅登记发布必需的程序、引擎与网页静态资源以及许可证说明，不包含任何运行时生成的数据。源码工作区内 `scripts/dev/Start-Desktop.bat`、`scripts/dev/Start-Web.bat`、`.build-tools/` 和构建缓存也不属于便携包；ZIP 不包含部署根的 `data/`、`.work/`、`workspace/`、`packages/`、密码库或用户文件。已有用户数据应保留在原位，不能通过清理发布文件间接删除。启动器只管理其自己启动的子进程，不清理其他实例或用户进程。
 
-如需在本机部署，**由用户确认目标后**运行 `scripts/Publish-Local.ps1`；默认部署目标为源码工作区的**父目录**，即 `E:\QuickExtract\workspace` 的父目录 `E:\QuickExtract`。该脚本会写到工作区外，请勿误当作仅检查 ZIP 的测试。先退出对应应用并备份数据，再由用户决定是否实际部署；清单校验与离线隔离测试可先在工作区完成。
+如需在本机部署，**由用户确认目标后**运行 `scripts/Publish-Local.ps1`；仅当源码目录名称恰为 `workspace` 时，默认部署目标才是它的**父目录**，即 `E:\QuickExtract\workspace` 的父目录 `E:\QuickExtract`。其他工作区必须显式传入 `-InstallDirectory`。该脚本会写到工作区外，请勿误当作仅检查 ZIP 的测试。先退出对应应用并备份数据，再由用户决定是否实际部署；清单校验与离线隔离测试可先在工作区完成。
 
 ## 目录结构
 
