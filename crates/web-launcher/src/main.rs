@@ -173,12 +173,13 @@ fn start_service(state: &mut State) -> Result<(), String> {
     if !web.join("index.html").is_file() || !worker.is_file() {
         return Err("网页资源或解压 Worker 不完整，请重新构建发布目录。".into());
     }
-    let runtime_data = runtime.join(".quickextract-runtime");
+    // Keep every per-instance worker path short; retain the old release layout lookup.
+    let runtime_data = runtime.join(".qe");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let instance = runtime_data.join(format!("{}-{stamp}", std::process::id()));
+    let instance = runtime_data.join(format!("{:x}-{:x}", std::process::id(), stamp));
     fs::create_dir_all(&instance).map_err(|e| format!("无法创建实例目录：{e}"))?;
     let log = instance.join("service.log");
     let log_out = File::create(&log).map_err(|e| format!("无法创建日志：{e}"))?;
@@ -194,7 +195,7 @@ fn start_service(state: &mut State) -> Result<(), String> {
         .env("QUICKEXTRACT_PORT", "18787")
         .env("QUICKEXTRACT_WEB_DIST", web)
         .env("QUICKEXTRACT_WORKER", worker)
-        .env("QUICKEXTRACT_SCRATCH", instance.join("scratch"))
+        .env("QUICKEXTRACT_SCRATCH", instance.join("s"))
         .env("QUICKEXTRACT_NO_BROWSER", "1")
         .stdout(Stdio::from(log_out))
         .stderr(Stdio::from(log_err));

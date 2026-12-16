@@ -115,9 +115,19 @@ fn worker_path() -> Result<PathBuf, String> {
     Ok(app_directory()?.join("quickextract-worker.exe"))
 }
 
-fn worker_temp_dir(config: &Value) -> Result<Option<String>, String> {
+fn worker_temp_dir_for_project(
+    config: &Value,
+    project_root: &Path,
+) -> Result<Option<String>, String> {
     match config["temp_mode"].as_str().unwrap_or("auto") {
-        "auto" | "output" => Ok(None),
+        "auto" => Ok(Some(
+            project_root
+                .join(".work")
+                .join("t")
+                .to_string_lossy()
+                .into_owned(),
+        )),
+        "output" => Ok(None),
         "app" => Ok(Some(
             data_directory()?
                 .join("temp")
@@ -132,6 +142,9 @@ fn worker_temp_dir(config: &Value) -> Result<Option<String>, String> {
             .ok_or_else(|| "请选择有效的绝对临时目录".into()),
         _ => Err("无效的临时目录模式".into()),
     }
+}
+fn worker_temp_dir(config: &Value) -> Result<Option<String>, String> {
+    worker_temp_dir_for_project(config, &project_directory()?)
 }
 
 #[tauri::command]
@@ -196,6 +209,7 @@ async fn probe_output(payload: Value) -> Result<Value, String> {
         if response["id"] != id || !response["ok"].is_boolean() {
             return Err("探测结果与请求不匹配".into());
         }
+        // Forward the complete worker response unchanged, including diagnostic `steps`.
         Ok(response)
     })
     .await
@@ -244,7 +258,7 @@ fn start_task(
         }
     });
     let worker = worker_path()?;
-    let scratch = worker.parent().unwrap().join("work").join(&id);
+    let scratch = project_directory()?.join(".work").join("t").join(&id);
     fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
     let mut command = Command::new(worker);
     command
@@ -585,20 +599,34 @@ mod tests {
     }
     #[test]
     fn temp_mode_maps_to_optional_worker_path() {
+        let project = Path::new(r"C:\QuickExtract");
         assert_eq!(
-            worker_temp_dir(&json!({"temp_mode":"auto","temp_dir":"ignored"})).unwrap(),
+            worker_temp_dir_for_project(&json!({"temp_mode":"auto","temp_dir":"ignored"}), project)
+                .unwrap(),
+            Some(r"C:\QuickExtract\.work\t".into())
+        );
+        assert_eq!(
+            worker_temp_dir_for_project(
+                &json!({"temp_mode":"output","temp_dir":"ignored"}),
+                project
+            )
+            .unwrap(),
             None
         );
         assert_eq!(
-            worker_temp_dir(&json!({"temp_mode":"output","temp_dir":"ignored"})).unwrap(),
-            None
-        );
-        assert_eq!(
-            worker_temp_dir(&json!({"temp_mode":"custom","temp_dir":r"C:\scratch"})).unwrap(),
+            worker_temp_dir_for_project(
+                &json!({"temp_mode":"custom","temp_dir":r"C:\scratch"}),
+                project
+            )
+            .unwrap(),
             Some(r"C:\scratch".into())
         );
-        assert!(worker_temp_dir(&json!({"temp_mode":"custom","temp_dir":"relative"})).is_err());
-        assert!(worker_temp_dir(&json!({"temp_mode":"not-a-mode"})).is_err());
+        assert!(worker_temp_dir_for_project(
+            &json!({"temp_mode":"custom","temp_dir":"relative"}),
+            project
+        )
+        .is_err());
+        assert!(worker_temp_dir_for_project(&json!({"temp_mode":"not-a-mode"}), project).is_err());
     }
     #[test]
     fn extraction_and_organization_share_reservation() {

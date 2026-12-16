@@ -1,4 +1,5 @@
 /.build-tools/
+/.work/
 /.quickextract-api/
 /target/
 /node_modules/

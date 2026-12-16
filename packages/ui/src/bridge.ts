@@ -30,7 +30,9 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export interface OrganizeOptions { input: string; output: string; mode: 'smart' | 'flat' | 'empty'; keep_top: boolean; clean_empty: boolean; conflict: 'skip' | 'rename' }
 export interface OrganizePreview { token: string; scanned: number; moves: number; conflicts: number; empty_dirs: number; items: { from: string; to: string; status: string }[] }
 export interface OrganizeResult { moved: number; removed: number; skipped: number; errors: string[] }
-export interface VaultEntry { id: string; label: string; last_used: number }
+export interface VaultEntry { id: string; label: string; password: string; last_used: number }
+export interface ProbeStep { name: string; ok: boolean | null; detail: string }
+export interface OutputProbe { ok: boolean; error?: string; available_bytes?: number; steps?: ProbeStep[] }
 export interface VaultList { entries: VaultEntry[]; auto_fill: boolean; ask_save: boolean; last_id: string | null }
 export function createBridge(mode: Mode) {
   return {
@@ -67,7 +69,7 @@ export function createBridge(mode: Mode) {
     organizeRecover(): Promise<OrganizeResult> { return invoke('organize_recover', { payload: {} }); },
     vaultList(): Promise<VaultList> { return invoke('vault_list', { payload: {} }); },
     vaultRead(id: string): Promise<string> { return invoke('vault_read', { payload: { id } }); },
-    probeOutput(output: string): Promise<{ ok: boolean; error?: string; available_bytes?: number }> { return invoke('probe_output', { payload: { output } }); },
+    probeOutput(output: string): Promise<OutputProbe> { return invoke('probe_output', { payload: { output } }); },
     openVaultWindow(): Promise<void> { return invoke('open_vault_window'); },
     vaultSave(payload: { label: string; password: string }): Promise<string> { return invoke('vault_save', { payload }); },
     vaultUpdate(payload: { id: string; label: string; password: string }): Promise<string> { return invoke('vault_update', { payload }); },

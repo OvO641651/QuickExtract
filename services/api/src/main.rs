@@ -10,8 +10,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
+    io::SeekFrom,
     path::{Component, Path as FsPath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -19,7 +20,7 @@ use std::{
 };
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::{oneshot, Semaphore},
 };
@@ -41,6 +42,8 @@ struct Task {
     status: Status,
     error: Option<String>,
     report: Option<Value>,
+    #[serde(skip)]
+    directory: PathBuf,
 }
 struct Running {
     cancel: oneshot::Sender<()>,
@@ -71,6 +74,36 @@ struct Config {
     nested_min_bytes: u64,
     #[serde(default)]
     compact_dirs: bool,
+    #[serde(default)]
+    organize: Option<Organize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Organize {
+    mode: OrganizeMode,
+    #[serde(default)]
+    keep_top: bool,
+    conflict: ConflictMode,
+    #[serde(default)]
+    clean_empty: bool,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OrganizeMode {
+    Smart,
+    Flat,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ConflictMode {
+    Skip,
+    Rename,
+}
+#[derive(Serialize)]
+struct ListedFile {
+    index: usize,
+    path: String,
+    size: u64,
 }
 #[derive(Deserialize, Serialize, Default)]
 struct Limits {
@@ -102,6 +135,8 @@ fn valid_rel(s: &str) -> bool {
     !s.is_empty()
         && !p.is_absolute()
         && !s.contains('\\')
+        && !s.contains(':')
+        && !s.contains('\0')
         && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
 async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
@@ -117,15 +152,41 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
             .unwrap_or_default()
             .as_nanos()
     );
-    let dir = a.scratch.join(&id);
-    let input = dir.join("input");
-    let output = dir.join("output");
-    if let Err(e) = fs::create_dir_all(&input).await {
-        return bad(StatusCode::INTERNAL_SERVER_ERROR, e);
+    // The public ID is opaque; use a compact private directory to preserve path budget.
+    let dir = a.scratch.join(format!(
+        "t{:x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let input = dir.join("i");
+    let output = dir.join("o");
+    let temp = dir.join("t");
+    if fs::create_dir(&dir).await.is_err() {
+        return bad(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot allocate task workspace",
+        );
+    }
+    if fs::create_dir(&temp).await.is_err() || fs::create_dir(&input).await.is_err() {
+        let _ = fs::remove_dir_all(&dir).await;
+        return bad(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot prepare task workspace",
+        );
     }
     let (mut config, mut paths): (Option<Config>, Option<Vec<String>>) = (None, None);
     let (mut files, mut bytes) = (0usize, 0usize);
-    while let Ok(Some(mut field)) = mp.next_field().await {
+    loop {
+        let mut field = match mp.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(_) => {
+                let _ = fs::remove_dir_all(&dir).await;
+                return bad(StatusCode::BAD_REQUEST, "invalid multipart upload");
+            }
+        };
         let name = field.name().unwrap_or("").to_string();
         if name == "config" {
             if let Ok(t) = field.text().await {
@@ -154,27 +215,43 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
             let dest = input.join(&rel);
             if let Some(parent) = dest.parent() {
                 if fs::create_dir_all(parent).await.is_err() {
+                    let _ = fs::remove_dir_all(&dir).await;
                     return bad(StatusCode::BAD_REQUEST, "invalid path");
                 }
             }
-            let mut f = match fs::File::create(dest).await {
+            let mut f = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+                .await
+            {
                 Ok(f) => f,
-                Err(e) => return bad(StatusCode::BAD_REQUEST, e),
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&dir).await;
+                    return bad(StatusCode::BAD_REQUEST, "duplicate or invalid upload path");
+                }
             };
             loop {
                 match field.chunk().await {
                     Ok(Some(ch)) => {
                         bytes += ch.len();
                         if bytes > MAX_UPLOAD {
+                            drop(f);
                             let _ = fs::remove_dir_all(&dir).await;
                             return bad(StatusCode::PAYLOAD_TOO_LARGE, "upload limit exceeded");
                         }
                         if f.write_all(&ch).await.is_err() {
+                            drop(f);
+                            let _ = fs::remove_dir_all(&dir).await;
                             return bad(StatusCode::INTERNAL_SERVER_ERROR, "write failed");
                         }
                     }
                     Ok(None) => break,
-                    Err(e) => return bad(StatusCode::BAD_REQUEST, e),
+                    Err(_) => {
+                        drop(f);
+                        let _ = fs::remove_dir_all(&dir).await;
+                        return bad(StatusCode::BAD_REQUEST, "invalid upload stream");
+                    }
                 }
             }
         }
@@ -188,14 +265,79 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     };
     if files == 0
         || p.len() != files
-        || c.limits.max_bytes == 0
-        || c.limits.max_entries == 0
+        || (c.organize.is_none() && (c.limits.max_bytes == 0 || c.limits.max_entries == 0))
         || c.limits.max_depth > 64
     {
         let _ = fs::remove_dir_all(&dir).await;
         return bad(StatusCode::BAD_REQUEST, "invalid paths/files/limits");
     };
-    let msg = json!({"id":id,"input":input,"output":output,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"delete_source":false,"engine":"auto"});
+    if let Some(organize) = c.organize {
+        a.tasks.lock().unwrap().insert(
+            id.clone(),
+            Task {
+                id: id.clone(),
+                status: Status::Running,
+                error: None,
+                report: None,
+                directory: dir.clone(),
+            },
+        );
+        let state = a.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let work = dir.clone();
+            let prepared =
+                tokio::task::spawn_blocking(move || -> Result<Vec<ListedFile>, &'static str> {
+                    let organized = organize_output(&input, &work, &organize)?;
+                    let archive = work.join("result.zip");
+                    if !pack_result(&organized, &archive) {
+                        return Err("cannot prepare organized ZIP");
+                    }
+                    Ok(zip_entries(&archive)?
+                        .into_iter()
+                        .map(|(entry, _)| entry)
+                        .collect())
+                })
+                .await;
+            {
+                let mut tasks = state.tasks.lock().unwrap();
+                if let Some(task) = tasks.get_mut(&task_id) {
+                    match prepared {
+                        Ok(Ok(files)) => {
+                            task.status = Status::Succeeded;
+                            task.report = Some(
+                                json!({"outputs":files.iter().map(|f| &f.path).collect::<Vec<_>>(),"source_count":files.len(),"scanned":files.len(),"result_root":".","outcome":"success","message":"整理完成"}),
+                            );
+                        }
+                        _ => {
+                            task.status = Status::Failed;
+                            task.error = Some("cannot organize uploaded files".into());
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&dir.join("i")).await;
+            let _ = fs::remove_dir_all(&dir.join("t")).await;
+            let _ = fs::remove_dir_all(&dir.join("organized")).await;
+            let failed = {
+                let tasks = state.tasks.lock().unwrap();
+                !matches!(
+                    tasks.get(&task_id).map(|t| &t.status),
+                    Some(Status::Succeeded)
+                )
+            };
+            if failed {
+                let _ = fs::remove_dir_all(&dir).await;
+            }
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({"id":id,"status":"running"})),
+        )
+            .into_response();
+    }
+    let msg = json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"delete_source":false,"engine":"auto"});
     let mut child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -206,7 +348,8 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_dir_all(&dir).await;
-            return bad(StatusCode::SERVICE_UNAVAILABLE, e);
+            let _ = e;
+            return bad(StatusCode::SERVICE_UNAVAILABLE, "worker unavailable");
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -216,6 +359,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
             .is_err()
         {
             let _ = child.kill().await;
+            let _ = fs::remove_dir_all(&dir).await;
             return bad(StatusCode::INTERNAL_SERVER_ERROR, "worker stdin failed");
         }
     }
@@ -227,6 +371,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 status: Status::Running,
                 error: None,
                 report: None,
+                directory: dir.clone(),
             },
         );
     }
@@ -237,6 +382,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         .insert(id.clone(), Running { cancel: cancel_tx });
     let b = a.clone();
     let tid = id.clone();
+    let task_dir = dir.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let mut child = child;
@@ -253,49 +399,70 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         .and_then(Value::as_bool)
                         == Some(true)
                 {
-                    let worker_report = parsed
+                    let mut worker_report = parsed
                         .as_ref()
                         .and_then(|x| x.get("report").cloned())
                         .or_else(|| parsed.clone());
-                    let outputs = worker_report
+                    // Worker reports contain internal absolute paths: never echo them to HTTP clients.
+                    if let Some(Value::Object(ref mut obj)) = worker_report {
+                        obj.insert("result_root".into(), json!("."));
+                        obj.remove("outputs");
+                    }
+                    let outputs = parsed
                         .as_ref()
                         .and_then(|x| x.get("outputs"))
                         .and_then(Value::as_array)
                         .map_or(0, Vec::len);
                     if outputs == 0 {
                         status = Status::Succeeded;
+                        if let Some(Value::Object(ref mut obj)) = worker_report {
+                            obj.insert("outputs".into(), json!([]));
+                        }
                         report = worker_report;
                     } else {
-                        let out = b.scratch.join(&tid).join("output");
-                        let zip = b.scratch.join(&tid).join("result.zip");
-                        if tokio::task::spawn_blocking(move || pack_result(&out, &zip))
-                            .await
-                            .unwrap_or(false)
-                        {
+                        let out = task_dir.join("o");
+                        let zip = task_dir.join("result.zip");
+                        let packed = tokio::task::spawn_blocking(move || {
+                            if !pack_result(&out, &zip) {
+                                return Err("failed to create result ZIP");
+                            }
+                            zip_entries(&zip).map(|entries| {
+                                entries
+                                    .into_iter()
+                                    .map(|(entry, _)| entry.path)
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .await;
+                        if let Ok(Ok(files)) = packed {
                             status = Status::Succeeded;
+                            if let Some(Value::Object(ref mut obj)) = worker_report {
+                                obj.insert("outputs".into(), json!(files));
+                            }
                             report = worker_report;
                         } else {
-                            error = Some("failed to create result ZIP".into())
+                            error = Some("failed to prepare result ZIP".into())
                         }
                     }
                 } else {
-                    error = parsed
-                        .and_then(|x| x.get("error").and_then(Value::as_str).map(str::to_owned))
-                        .or(Some("worker failed".into()))
+                    error = Some("extraction failed; check archive and options".into())
                 }
             }
             Err(e) => {
                 if e == "cancelled" {
                     status = Status::Cancelled
                 } else {
-                    error = Some(e)
+                    let _ = e;
+                    error = Some("worker unavailable".into())
                 }
             }
         }
-        let task_dir = b.scratch.join(&tid);
+        let task_dir = task_dir;
         if matches!(status, Status::Succeeded) {
-            let _ = fs::remove_dir_all(task_dir.join("input")).await;
-            let _ = fs::remove_dir_all(task_dir.join("output")).await;
+            let _ = fs::remove_dir_all(task_dir.join("i")).await;
+            let _ = fs::remove_dir_all(task_dir.join("o")).await;
+            let _ = fs::remove_dir_all(task_dir.join("t")).await;
+            let _ = fs::remove_dir_all(task_dir.join("organized")).await;
         } else {
             let _ = fs::remove_dir_all(&task_dir).await;
         }
@@ -329,6 +496,101 @@ async fn cancel(State(a): State<App>, Path(id): Path<String>) -> Response {
         bad(StatusCode::CONFLICT, "task is not running")
     }
 }
+fn organize_output(
+    out: &FsPath,
+    workspace: &FsPath,
+    options: &Organize,
+) -> Result<PathBuf, &'static str> {
+    use std::fs;
+    let target = workspace.join("organized");
+    fs::create_dir(&target).map_err(|_| "cannot prepare organized output")?;
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(out).follow_links(false) {
+        let entry = entry.map_err(|_| "cannot scan output")?;
+        if entry.file_type().is_symlink() {
+            return Err("result contains links");
+        }
+        if entry.file_type().is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(out)
+                .map_err(|_| "invalid output")?
+                .to_path_buf();
+            if !valid_rel(&rel.to_string_lossy().replace('\\', "/")) {
+                return Err("invalid output");
+            }
+            files.push(rel);
+        }
+    }
+    files.sort();
+    let mut branches: HashMap<Vec<std::ffi::OsString>, HashSet<std::ffi::OsString>> =
+        HashMap::new();
+    for rel in &files {
+        let parts: Vec<_> = rel
+            .components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect();
+        for i in 0..parts.len() {
+            branches
+                .entry(parts[..i].to_vec())
+                .or_default()
+                .insert(parts[i].clone());
+        }
+    }
+    let mut reserved = HashSet::new();
+    for rel in files {
+        let parts: Vec<_> = rel
+            .components()
+            .map(|part| part.as_os_str().to_owned())
+            .collect();
+        let mut name = PathBuf::new();
+        match options.mode {
+            OrganizeMode::Flat => name.push(parts.last().ok_or("invalid output")?),
+            OrganizeMode::Smart => {
+                for i in 0..parts.len() {
+                    if i + 1 == parts.len()
+                        || (options.keep_top && i == 0)
+                        || branches
+                            .get(&parts[..i].to_vec())
+                            .is_some_and(|b| b.len() > 1)
+                    {
+                        name.push(&parts[i]);
+                    }
+                }
+            }
+        }
+        let mut dest = target.join(&name);
+        let key = |p: &FsPath| p.to_string_lossy().to_lowercase();
+        if reserved.contains(&key(&dest)) {
+            if matches!(options.conflict, ConflictMode::Skip) {
+                continue;
+            }
+            let stem = name.file_stem().ok_or("invalid output")?.to_string_lossy();
+            let ext = name
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            dest = (2..10000)
+                .map(|i| target.join(name.with_file_name(format!("{stem} ({i}){ext}"))))
+                .find(|candidate| !reserved.contains(&key(candidate)))
+                .ok_or("too many output conflicts")?;
+        }
+        reserved.insert(key(&dest));
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|_| "cannot organize result")?;
+        }
+        let mut source = fs::File::open(out.join(&rel)).map_err(|_| "cannot read uploaded file")?;
+        let mut destination = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .map_err(|_| "cannot organize result")?;
+        std::io::copy(&mut source, &mut destination).map_err(|_| "cannot organize result")?;
+    }
+    // Empty directories never appear in ZIP; clean_empty affects only the isolated copy.
+    let _ = options.clean_empty;
+    Ok(target)
+}
 fn pack_result(dir: &std::path::Path, zip_path: &std::path::Path) -> bool {
     use std::{
         fs::File,
@@ -350,6 +612,9 @@ fn pack_result(dir: &std::path::Path, zip_path: &std::path::Path) -> bool {
         Err(_) => return false,
     };
     for e in walk {
+        if e.file_type().is_symlink() {
+            return false;
+        }
         if !e.file_type().is_file() {
             continue;
         }
@@ -379,6 +644,90 @@ fn pack_result(dir: &std::path::Path, zip_path: &std::path::Path) -> bool {
     }
     zip.finish().is_ok()
 }
+fn zip_entries(path: &FsPath) -> Result<Vec<(ListedFile, u64)>, &'static str> {
+    let file = std::fs::File::open(path).map_err(|_| "result archive unavailable")?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|_| "invalid result archive")?;
+    let mut entries = Vec::new();
+    for raw in 0..zip.len() {
+        let item = zip.by_index(raw).map_err(|_| "invalid result archive")?;
+        if item.is_dir() {
+            continue;
+        }
+        let name = item.name();
+        if !valid_rel(name) || item.compression() != zip::CompressionMethod::Stored {
+            return Err("invalid result entry");
+        }
+        entries.push((
+            ListedFile {
+                index: entries.len(),
+                path: name.to_owned(),
+                size: item.size(),
+            },
+            item.data_start(),
+        ));
+        if entries.len() > 100_000 {
+            return Err("too many result entries");
+        }
+    }
+    Ok(entries)
+}
+async fn result_files(State(a): State<App>, Path(id): Path<String>) -> Response {
+    let task = a.tasks.lock().unwrap().get(&id).cloned();
+    let Some(task) = task else {
+        return bad(StatusCode::NOT_FOUND, "task not found");
+    };
+    if !matches!(task.status, Status::Succeeded) {
+        return bad(StatusCode::CONFLICT, "task result is not ready");
+    }
+    let zip = task.directory.join("result.zip");
+    match tokio::task::spawn_blocking(move || zip_entries(&zip)).await {
+        Ok(Ok(entries)) => {
+            Json(json!({"files":entries.into_iter().map(|(file, _)| file).collect::<Vec<_>>() }))
+                .into_response()
+        }
+        _ => bad(StatusCode::NOT_FOUND, "result archive unavailable"),
+    }
+}
+async fn result_file(State(a): State<App>, Path((id, index)): Path<(String, usize)>) -> Response {
+    let task = a.tasks.lock().unwrap().get(&id).cloned();
+    let Some(task) = task else {
+        return bad(StatusCode::NOT_FOUND, "task not found");
+    };
+    if !matches!(task.status, Status::Succeeded) {
+        return bad(StatusCode::CONFLICT, "task result is not ready");
+    }
+    let zip = task.directory.join("result.zip");
+    let lookup = zip.clone();
+    let Some((entry, offset)) =
+        (match tokio::task::spawn_blocking(move || zip_entries(&lookup)).await {
+            Ok(Ok(entries)) => entries.into_iter().nth(index),
+            _ => None,
+        })
+    else {
+        return bad(StatusCode::NOT_FOUND, "file index not found");
+    };
+    let mut file = match fs::File::open(zip).await {
+        Ok(file) => file,
+        Err(_) => return bad(StatusCode::NOT_FOUND, "result archive unavailable"),
+    };
+    if file.seek(SeekFrom::Start(offset)).await.is_err() {
+        return bad(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "result archive unavailable",
+        );
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, entry.size.to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"result-file\"",
+        )
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(
+            file.take(entry.size),
+        )))
+        .unwrap_or_else(|_| bad(StatusCode::INTERNAL_SERVER_ERROR, "response error"))
+}
 async fn result(State(a): State<App>, Path(id): Path<String>) -> Response {
     let Some(task) = a.tasks.lock().unwrap().get(&id).cloned() else {
         return bad(StatusCode::NOT_FOUND, "task not found");
@@ -386,23 +735,10 @@ async fn result(State(a): State<App>, Path(id): Path<String>) -> Response {
     if !matches!(task.status, Status::Succeeded) {
         return bad(StatusCode::CONFLICT, "task result is not ready");
     }
-    if task
-        .report
-        .as_ref()
-        .and_then(|x| x.get("outputs"))
-        .and_then(Value::as_array)
-        .map_or(true, Vec::is_empty)
-    {
-        return bad(
-            StatusCode::CONFLICT,
-            task.report
-                .as_ref()
-                .and_then(|x| x.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("没有可下载的文件"),
-        );
+    if !task.directory.join("result.zip").is_file() {
+        return bad(StatusCode::CONFLICT, "没有可下载的文件");
     }
-    let f = match fs::File::open(a.scratch.join(&id).join("result.zip")).await {
+    let f = match fs::File::open(task.directory.join("result.zip")).await {
         Ok(f) => f,
         Err(_) => return bad(StatusCode::NOT_FOUND, "result archive unavailable"),
     };
@@ -571,6 +907,8 @@ async fn main() {
         .route("/api/tasks/:id", get(get_task))
         .route("/api/tasks/:id/cancel", post(cancel))
         .route("/api/tasks/:id/result", get(result))
+        .route("/api/tasks/:id/files", get(result_files))
+        .route("/api/tasks/:id/files/:index", get(result_file))
         .with_state(app)
         .layer(DefaultBodyLimit::max(MAX_UPLOAD + 4 * 1024 * 1024))
         .layer(middleware::from_fn(same_origin));

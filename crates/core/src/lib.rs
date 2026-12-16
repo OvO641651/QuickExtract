@@ -235,76 +235,262 @@ fn output_io_error(action: &str, path: &Path, error: std::io::Error) -> anyhow::
 /// Exercise the output volume as the worker's actual identity, without modifying
 /// any pre-existing entry. A missing output is tested at its nearest existing parent.
 /// The returned capacity is the space available to this process, not total volume size.
-pub fn probe_output(output: &Path) -> Result<u64> {
-    let absolute = if output.is_absolute() {
-        output.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| output_io_error("确定输出路径", output, e))?
-            .join(output)
-    };
-    let mut existing = absolute.as_path();
-    loop {
-        match fs::symlink_metadata(existing) {
-            Ok(meta) => {
-                if is_link(&meta) {
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeStep {
+    pub name: String,
+    /// None means this step was skipped after an earlier failure.
+    pub ok: Option<bool>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputProbe {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub available_bytes: Option<u64>,
+    pub steps: Vec<ProbeStep>,
+}
+
+fn record_probe<T>(steps: &mut [ProbeStep], index: usize, result: Result<T>) -> Result<T> {
+    match &result {
+        Ok(_) => {
+            steps[index].ok = Some(true);
+            steps[index].detail = "成功".into();
+        }
+        Err(error) => {
+            steps[index].ok = Some(false);
+            steps[index].detail = format!("{error:#}");
+        }
+    }
+    result
+}
+
+/// Independent plain-file and subdirectory checks use exclusively owned random
+/// temporary entries; no existing entry is opened for writing or removed.
+pub fn probe_output_diagnostic(output: &Path) -> OutputProbe {
+    let mut steps: Vec<ProbeStep> = [
+        "path",
+        "file",
+        "directory",
+        "read_write",
+        "rename",
+        "space",
+        "cleanup",
+    ]
+    .iter()
+    .map(|name| ProbeStep {
+        name: (*name).into(),
+        ok: None,
+        detail: "未执行".into(),
+    })
+    .collect();
+    let mut plain_file = None;
+    let mut sandbox = None;
+    let result: Result<u64> = (|| {
+        let existing = record_probe(
+            &mut steps,
+            0,
+            (|| {
+                let absolute = if output.is_absolute() {
+                    output.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| output_io_error("确定输出路径", output, e))?
+                        .join(output)
+                };
+                let mut existing = absolute.as_path();
+                loop {
+                    match fs::symlink_metadata(existing) {
+                        Ok(meta) => {
+                            if is_link(&meta) {
+                                return Err(anyhow!(
+                                    "检查输出路径 {}: 禁止链接或重解析点",
+                                    existing.display()
+                                ));
+                            }
+                            if !meta.is_dir() {
+                                return Err(anyhow!(
+                                    "检查输出路径 {}: 不是目录",
+                                    existing.display()
+                                ));
+                            }
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            existing = existing.parent().ok_or_else(|| {
+                                anyhow!("检查输出路径 {}: 无法定位现有父目录", absolute.display())
+                            })?;
+                        }
+                        Err(error) => return Err(output_io_error("检查输出路径", existing, error)),
+                    }
+                }
+                for ancestor in existing.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+                    let meta = fs::symlink_metadata(ancestor)
+                        .map_err(|error| output_io_error("检查输出路径", ancestor, error))?;
+                    if is_link(&meta) {
+                        return Err(anyhow!(
+                            "检查输出路径 {}: 禁止链接或重解析点",
+                            ancestor.display()
+                        ));
+                    }
+                }
+                Ok(existing.to_path_buf())
+            })(),
+        )?;
+        // tempfile retries collisions; a failure on one chosen random name is
+        // never treated as proof that the whole output volume is inaccessible.
+        let file_result = record_probe(
+            &mut steps,
+            1,
+            (|| {
+                let mut file = tempfile::Builder::new()
+                    .prefix(".qe-p-")
+                    .tempfile_in(&existing)
+                    .map_err(|e| output_io_error("创建普通探测文件", &existing, e))?;
+                file.write_all(b"probe")
+                    .and_then(|_| file.as_file().sync_all())
+                    .map_err(|e| output_io_error("写入普通探测文件", file.path(), e))?;
+                let content = fs::read(file.path())
+                    .map_err(|e| output_io_error("读取普通探测文件", file.path(), e))?;
+                if content != b"probe" {
                     return Err(anyhow!(
-                        "检查输出路径 {}: 禁止链接或重解析点",
-                        existing.display()
+                        "校验普通探测文件 {}: 数据不一致",
+                        file.path().display()
                     ));
                 }
-                if !meta.is_dir() {
-                    return Err(anyhow!("检查输出路径 {}: 不是目录", existing.display()));
+                Ok(file)
+            })(),
+        );
+        let directory_result = record_probe(
+            &mut steps,
+            2,
+            tempfile::Builder::new()
+                .prefix(".qe-p-")
+                .tempdir_in(&existing)
+                .map_err(|e| output_io_error("创建探测子目录", &existing, e)),
+        );
+        let first_failure = file_result
+            .as_ref()
+            .err()
+            .or_else(|| directory_result.as_ref().err())
+            .map(|e| anyhow!("{e:#}"));
+        plain_file = file_result.ok();
+        sandbox = directory_result.ok();
+        if let Some(error) = first_failure {
+            // Capacity can still be queried even when creation is denied.
+            let _ = record_probe(
+                &mut steps,
+                5,
+                available_space(&existing)
+                    .map_err(|e| output_io_error("查询可用空间", &existing, e)),
+            );
+            return Err(error);
+        }
+        let first = sandbox.as_ref().unwrap().path().join("write");
+        let second = sandbox.as_ref().unwrap().path().join("renamed");
+        let payload = b"quickextract disk probe";
+        record_probe(
+            &mut steps,
+            3,
+            (|| {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&first)
+                    .map_err(|e| output_io_error("创建探测文件", &first, e))?;
+                file.write_all(payload)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| output_io_error("写入探测文件", &first, e))?;
+                drop(file);
+                let read =
+                    fs::read(&first).map_err(|e| output_io_error("读取探测文件", &first, e))?;
+                if read != payload {
+                    return Err(anyhow!("校验探测文件 {}: 读写数据不一致", first.display()));
                 }
-                break;
+                Ok(())
+            })(),
+        )?;
+        record_probe(
+            &mut steps,
+            4,
+            fs::rename(&first, &second).map_err(|e| output_io_error("重命名探测文件", &second, e)),
+        )?;
+        record_probe(
+            &mut steps,
+            5,
+            available_space(&existing).map_err(|e| output_io_error("查询可用空间", &existing, e)),
+        )
+    })();
+    // Only the tempfile handles we created are cleaned. Their Drop also safely
+    // retries cleanup if close fails; never recursively delete a caller path.
+    let created_entries = plain_file.is_some() || sandbox.is_some();
+    let file_cleanup = plain_file.map(|file| {
+        file.close()
+            .map_err(|e| output_io_error("删除普通探测文件", output, e))
+    });
+    let dir_cleanup = sandbox.map(|dir| {
+        dir.close()
+            .map_err(|e| output_io_error("删除探测子目录", output, e))
+    });
+    let cleanup = file_cleanup
+        .unwrap_or(Ok(()))
+        .and(dir_cleanup.unwrap_or(Ok(())));
+    if created_entries {
+        let _ = record_probe(
+            &mut steps,
+            6,
+            cleanup.as_ref().map(|_| ()).map_err(|e| anyhow!("{e:#}")),
+        );
+    }
+    let failure = result.as_ref().err().or_else(|| cleanup.as_ref().err());
+    OutputProbe {
+        ok: failure.is_none(),
+        error: failure.map(|e| format!("{e:#}")),
+        available_bytes: result.ok(),
+        steps,
+    }
+}
+
+pub fn probe_output(output: &Path) -> Result<u64> {
+    let diagnostic = probe_output_diagnostic(output);
+    match (diagnostic.available_bytes, diagnostic.error) {
+        (Some(bytes), None) => Ok(bytes),
+        (_, Some(error)) => Err(anyhow!(error)),
+        _ => Err(anyhow!("输出探测未完成")),
+    }
+}
+
+#[cfg(windows)]
+fn extended_absolute_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Prefix;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    match absolute.components().next() {
+        Some(Component::Prefix(component)) => match component.kind() {
+            Prefix::Verbatim(_)
+            | Prefix::VerbatimUNC(_, _)
+            | Prefix::DeviceNS(_)
+            | Prefix::VerbatimDisk(_) => Ok(absolute),
+            Prefix::Disk(_) => {
+                let mut wide: Vec<u16> = r"\\?\".encode_utf16().collect();
+                wide.extend(absolute.as_os_str().encode_wide());
+                Ok(PathBuf::from(OsString::from_wide(&wide)))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                existing = existing.parent().ok_or_else(|| {
-                    anyhow!("检查输出路径 {}: 无法定位现有父目录", absolute.display())
-                })?;
+            Prefix::UNC(_, _) => {
+                let mut wide: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+                wide.extend(absolute.as_os_str().encode_wide().skip(2));
+                Ok(PathBuf::from(OsString::from_wide(&wide)))
             }
-            Err(error) => return Err(output_io_error("检查输出路径", existing, error)),
-        }
+        },
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "需要绝对路径",
+        )),
     }
-    for ancestor in existing.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        let meta = fs::symlink_metadata(ancestor)
-            .map_err(|error| output_io_error("检查输出路径", ancestor, error))?;
-        if is_link(&meta) {
-            return Err(anyhow!(
-                "检查输出路径 {}: 禁止链接或重解析点",
-                ancestor.display()
-            ));
-        }
-    }
-    let sandbox = tempfile::Builder::new()
-        .prefix(".quickextract-probe-")
-        .tempdir_in(existing)
-        .map_err(|error| output_io_error("创建探测临时目录", existing, error))?;
-    let first = sandbox.path().join("write");
-    let second = sandbox.path().join("renamed");
-    let payload = b"quickextract disk probe";
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&first)
-        .map_err(|error| output_io_error("创建探测文件", &first, error))?;
-    file.write_all(payload)
-        .and_then(|_| file.sync_all())
-        .map_err(|error| output_io_error("写入探测文件", &first, error))?;
-    drop(file);
-    let read = fs::read(&first).map_err(|error| output_io_error("读取探测文件", &first, error))?;
-    if read != payload {
-        return Err(anyhow!("校验探测文件 {}: 读写数据不一致", first.display()));
-    }
-    fs::rename(&first, &second)
-        .map_err(|error| output_io_error("重命名探测文件", &second, error))?;
-    fs::remove_file(&second).map_err(|error| output_io_error("删除探测文件", &second, error))?;
-    let available = available_space(existing)
-        .map_err(|error| output_io_error("查询可用空间", existing, error))?;
-    sandbox
-        .close()
-        .map_err(|error| output_io_error("删除探测临时目录", existing, error))?;
-    Ok(available)
 }
 
 #[cfg(windows)]
@@ -319,7 +505,8 @@ fn available_space(path: &Path) -> std::io::Result<u64> {
             free: *mut u64,
         ) -> i32;
     }
-    let wide: Vec<u16> = path
+    let extended = extended_absolute_path(path)?;
+    let wide: Vec<u16> = extended
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -419,6 +606,23 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn public_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = value.strip_prefix(r"\\?\") {
+        drive.to_string()
+    } else {
+        value.into_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn public_path(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 fn resolved_path(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -440,12 +644,9 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
     for part in missing.iter().rev() {
         resolved.push(part);
     }
-    let original = resolved.to_string_lossy();
-    if let Some(stripped) = original.strip_prefix(r"\\?\") {
-        Ok(PathBuf::from(stripped))
-    } else {
-        Ok(resolved)
-    }
+    // canonicalize returns a verbatim path on Windows. Never strip its prefix:
+    // \\?\UNC\server\share is not equivalent to UNC\server\share.
+    Ok(resolved)
 }
 
 fn is_result_marker_dir(path: &Path) -> bool {
@@ -543,8 +744,13 @@ fn hide_window(command: &mut Command) {
 fn staging_dir(req: &Request, default: &Path, prefix: &str) -> Result<tempfile::TempDir> {
     let base = req.temp_dir.as_deref().unwrap_or(default);
     checked_directory(base)?;
+    let short_prefix = if prefix.contains("compact") {
+        ".qe-c-"
+    } else {
+        ".qe-s-"
+    };
     tempfile::Builder::new()
-        .prefix(prefix)
+        .prefix(short_prefix)
         .tempdir_in(base)
         .map_err(|error| output_io_error("创建独立临时目录", base, error))
 }
@@ -556,6 +762,8 @@ fn move_same_volume(source: &Path, target: &Path, overwrite: bool) -> std::io::R
     extern "system" {
         fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
     }
+    let source = extended_absolute_path(source)?;
+    let target = extended_absolute_path(target)?;
     let source_wide: Vec<u16> = source
         .as_os_str()
         .encode_wide()
@@ -733,7 +941,7 @@ fn process_extracted_file(
         }
         commit_file(staged, out, req.overwrite)?;
         report.entries += 1;
-        report.outputs.push(out.to_string_lossy().into_owned());
+        report.outputs.push(public_path(out));
     }
     Ok(())
 }
@@ -982,7 +1190,7 @@ fn extract_compact_archive(
         .iter()
         .map(|file| {
             Path::new(file)
-                .strip_prefix(&stage_dest)
+                .strip_prefix(public_path(&stage_dest))
                 .map(Path::to_path_buf)
         })
         .collect::<std::result::Result<_, _>>()?;
@@ -1017,7 +1225,7 @@ fn extract_compact_archive(
     }
     for (source, output) in moves {
         commit_file(&source, &output, req.overwrite)?;
-        report.outputs.push(output.to_string_lossy().into_owned());
+        report.outputs.push(public_path(&output));
         report.entries += 1;
     }
     report.bytes = staged_report.bytes;
@@ -1133,7 +1341,7 @@ pub fn extract(req: &Request) -> Result<Report> {
     }
     let mut report = Report {
         engine: "rust-zip".into(),
-        result_root: result_root.to_string_lossy().into_owned(),
+        result_root: public_path(&result_root),
         source_count: sources.len() as u64,
         ..Default::default()
     };
@@ -1256,6 +1464,71 @@ mod tests {
         assert!(bytes > 0);
         assert!(!desired.exists());
         assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_paths_preserve_unc_and_both_move_arguments() {
+        let unc = Path::new(r"\\server\share\directory");
+        assert_eq!(
+            extended_absolute_path(unc).unwrap(),
+            Path::new(r"\\?\UNC\server\share\directory")
+        );
+        assert_eq!(
+            extended_absolute_path(Path::new(r"\\?\UNC\server\share\directory")).unwrap(),
+            Path::new(r"\\?\UNC\server\share\directory")
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("from");
+        let to = temp.path().join("to");
+        fs::write(&from, b"move").unwrap();
+        move_same_volume(&from, &to, false).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"move");
+        assert!(extended_absolute_path(&to)
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(r"\\?\"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probes_and_moves_paths_longer_than_260_and_500() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut root = extended_absolute_path(temp.path()).unwrap();
+        for (index, minimum) in [260, 500].into_iter().enumerate() {
+            while root.as_os_str().len() < minimum + 40 {
+                root.push("abcdefghijklmnopqrstuvwx");
+                fs::create_dir_all(&root).unwrap();
+            }
+            let desired = root.join("not-created/output");
+            let probe = probe_output_diagnostic(&desired);
+            assert!(probe.ok, "{minimum}: {:?}", probe.steps);
+            assert!(!desired.exists());
+            let source = root.join(format!("from-{index}"));
+            let destination = root.join(format!("destination-{index}"));
+            fs::write(&source, b"long path payload").unwrap();
+            move_same_volume(&source, &destination, false).unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), b"long path payload");
+            assert!(available_space(&root).unwrap() > 0);
+            assert_eq!(resolved_path(&destination).unwrap(), destination);
+        }
+    }
+
+    #[test]
+    fn probe_reports_individual_steps_without_touching_existing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("keep");
+        fs::write(&original, b"untouched").unwrap();
+        let result = probe_output_diagnostic(temp.path());
+        assert!(result.ok, "{:?}", result.steps);
+        assert_eq!(result.steps.len(), 7);
+        assert!(result.steps.iter().all(|step| step.ok == Some(true)));
+        assert_eq!(fs::read(original).unwrap(), b"untouched");
+        let bad = probe_output_diagnostic(&temp.path().join("keep/child"));
+        assert!(!bad.ok);
+        assert_eq!(bad.steps[0].ok, Some(false));
+        assert!(bad.steps[1..6].iter().all(|step| step.ok.is_none()));
+        assert_eq!(fs::read(temp.path().join("keep")).unwrap(), b"untouched");
     }
 
     #[test]

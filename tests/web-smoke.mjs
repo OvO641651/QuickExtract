@@ -57,8 +57,22 @@ try {
     return snapshot.status === 'succeeded' && snapshot;
   });
   const report = task.report;
+  assert(report.outputs.every(path => !/^[A-Za-z]:|^[/\\]/.test(path)), 'report must contain only relative output paths');
+  assert(!JSON.stringify(task).includes(scratch.replaceAll('\\', '\\\\')), 'report must not expose scratch path');
   assert.equal(report.source_count, 2, JSON.stringify(report));
   assert.equal(report.archive_count, 5, JSON.stringify(report));
+  const fileResponse = await fetch(`${origin}/api/tasks/${id}/files`);
+  assert.equal(fileResponse.status, 200);
+  const { files } = await fileResponse.json();
+  assert(files.length >= 3, JSON.stringify(files));
+  for (const [index, file] of files.entries()) {
+    assert.equal(file.index, index);
+    assert(!file.path.startsWith('/') && !file.path.includes('..'));
+    const single = await fetch(`${origin}/api/tasks/${id}/files/${index}`);
+    assert.equal(single.status, 200);
+    assert.equal((await single.arrayBuffer()).byteLength, file.size);
+  }
+  assert.equal((await fetch(`${origin}/api/tasks/${id}/files/999999`)).status, 404);
   const download = await fetch(`${origin}/api/tasks/${id}/result`);
   assert.equal(download.status, 200);
   const zipBytes = Buffer.from(await download.arrayBuffer());
@@ -73,6 +87,32 @@ try {
     'docs/docs.zi删.png/12.zi/12.jpg',
     'docs/docs.zi删.png/123.zi删.mp4/123.jpg',
   ]);
+  const organizeForm = new FormData();
+  organizeForm.append('config', JSON.stringify({ limits: { max_bytes: 67108864, max_entries: 200, max_depth: 8 }, organize: { mode: 'flat', keep_top: false, conflict: 'rename', clean_empty: true } }));
+  organizeForm.append('paths', JSON.stringify(['folder-a/notes.txt', 'folder-b/notes.txt', 'pictures/photo.png']));
+  for (const [name, content] of [['notes.txt', 'first'], ['notes.txt', 'second'], ['photo.png', 'picture']]) {
+    organizeForm.append('files', new Blob([content]), name);
+  }
+  const organizeResponse = await fetch(`${origin}/api/tasks`, { method: 'POST', body: organizeForm });
+  assert.equal(organizeResponse.status, 202);
+  const organizedId = (await organizeResponse.json()).id;
+  const organized = await until(async () => {
+    const snapshot = await (await fetch(`${origin}/api/tasks/${organizedId}`)).json();
+    if (snapshot.status === 'failed') throw Error(JSON.stringify(snapshot));
+    return snapshot.status === 'succeeded' && snapshot;
+  });
+  assert.deepEqual(organized.report.outputs.sort(), ['notes (2).txt', 'notes.txt', 'photo.png']);
+  const organizedFiles = (await (await fetch(`${origin}/api/tasks/${organizedId}/files`)).json()).files;
+  assert.equal(organizedFiles.length, 3);
+  const singleText = await fetch(`${origin}/api/tasks/${organizedId}/files/${organizedFiles.find(f => f.path === 'notes.txt').index}`);
+  assert.equal(await singleText.text(), 'first');
+  assert.equal((await fetch(`${origin}/api/tasks/${organizedId}/result`)).status, 200);
+  const duplicate = new FormData();
+  duplicate.append('config', JSON.stringify({ limits: { max_bytes: 1000, max_entries: 10, max_depth: 2 } }));
+  duplicate.append('paths', JSON.stringify(['duplicate.txt', 'duplicate.txt']));
+  duplicate.append('files', new Blob(['a']), 'duplicate.txt');
+  duplicate.append('files', new Blob(['b']), 'duplicate.txt');
+  assert.equal((await fetch(`${origin}/api/tasks`, {method:'POST',body:duplicate})).status, 400);
   console.log(JSON.stringify({ passed: true, source_count: report.source_count, archives: report.archive_count, files: jpgs, zipBytes: zipBytes.length }));
 } finally {
   socket?.close();

@@ -1,4 +1,4 @@
-use quickextract_core::{extract, probe_output, Request};
+use quickextract_core::{extract, probe_output_diagnostic, ProbeStep, Request};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -32,6 +32,139 @@ struct Response {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<Vec<ProbeStep>>,
+}
+
+#[cfg(windows)]
+fn token_step() -> ProbeStep {
+    use std::{ffi::c_void, mem::size_of, ptr};
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn IsTokenRestricted(token: *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: u32,
+            data: *mut c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let detail = (|| -> Result<String, String> {
+        let mut token = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) } == 0 {
+            return Err(format!(
+                "读取令牌失败，系统码 {:?}",
+                io::Error::last_os_error().raw_os_error()
+            ));
+        }
+        struct Token(*mut c_void);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+        let token = Token(token);
+        let restricted = unsafe { IsTokenRestricted(token.0) != 0 };
+        let mut app = 0u32;
+        let mut returned = 0u32;
+        let app_status = unsafe {
+            GetTokenInformation(
+                token.0,
+                29,
+                (&mut app as *mut u32).cast(),
+                size_of::<u32>() as u32,
+                &mut returned,
+            )
+        };
+        let app = if app_status == 0 {
+            format!(
+                "未知(系统码 {:?})",
+                io::Error::last_os_error().raw_os_error()
+            )
+        } else {
+            (app != 0).to_string()
+        };
+        // TokenIntegrityLevel (25) returns TOKEN_MANDATORY_LABEL, containing
+        // a pointer-sized SID followed by attributes. Obtain RID from the SID.
+        let mut buffer = vec![0usize; 64];
+        let integrity = if unsafe {
+            GetTokenInformation(
+                token.0,
+                25,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * size_of::<usize>()) as u32,
+                &mut returned,
+            )
+        } == 0
+        {
+            format!(
+                "未知(系统码 {:?})",
+                io::Error::last_os_error().raw_os_error()
+            )
+        } else {
+            let sid = buffer[0] as *const u8;
+            let buffer_start = buffer.as_ptr() as usize;
+            let buffer_end =
+                buffer_start + (returned as usize).min(buffer.len() * size_of::<usize>());
+            let sid_address = sid as usize;
+            if sid.is_null()
+                || sid_address < buffer_start
+                || sid_address.saturating_add(8) > buffer_end
+            {
+                "未知".into()
+            } else {
+                let count = unsafe { *sid.add(1) } as usize;
+                let sid_end = sid_address.saturating_add(8 + count * 4);
+                if count == 0 || count > 15 || sid_end > buffer_end {
+                    "未知".into()
+                } else {
+                    let offset = 8 + (count - 1) * 4;
+                    let rid = unsafe {
+                        u32::from_le_bytes([
+                            *sid.add(offset),
+                            *sid.add(offset + 1),
+                            *sid.add(offset + 2),
+                            *sid.add(offset + 3),
+                        ])
+                    };
+                    match rid {
+                        0..=0x0fff => "低于低完整性".into(),
+                        0x1000..=0x1fff => "低完整性".into(),
+                        0x2000..=0x2fff => "中完整性".into(),
+                        0x3000..=0x3fff => "高完整性".into(),
+                        _ => "系统完整性或更高".into(),
+                    }
+                }
+            }
+        };
+        Ok(format!(
+            "受限令牌={restricted}；AppContainer={app}；完整性={integrity}"
+        ))
+    })();
+    ProbeStep {
+        name: "process_token".into(),
+        // This is an observation, not a requirement for probe success.
+        ok: detail.as_ref().ok().map(|_| true),
+        detail: detail.unwrap_or_else(|error| format!("未知：{error}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn token_step() -> ProbeStep {
+    ProbeStep {
+        name: "process_token".into(),
+        ok: None,
+        detail: "仅 Windows 提供令牌诊断".into(),
+    }
 }
 fn main() {
     let stdin = io::stdin();
@@ -56,22 +189,33 @@ fn main() {
                 op: ProbeOp::ProbeOutput,
                 id,
                 output,
-            }) => match probe_output(&output) {
-                Ok(bytes) => Response {
+            }) => {
+                let mut diagnostic = probe_output_diagnostic(&output);
+                let token = token_step();
+                if !diagnostic.ok && token.detail.contains("完整性=低完整性") {
+                    let warning = "程序处于低完整性级别，Windows 可能阻止向此目录写入，请使用正常安装目录中的发行版";
+                    diagnostic.error = Some(format!(
+                        "{}；{warning}",
+                        diagnostic.error.unwrap_or_default()
+                    ));
+                    if let Some(step) = diagnostic
+                        .steps
+                        .iter_mut()
+                        .find(|step| step.ok == Some(false))
+                    {
+                        step.detail.push_str(&format!("；{warning}"));
+                    }
+                }
+                diagnostic.steps.push(token);
+                Response {
                     id,
-                    ok: true,
+                    ok: diagnostic.ok,
                     report: None,
-                    error: None,
-                    available_bytes: Some(bytes),
-                },
-                Err(err) => Response {
-                    id,
-                    ok: false,
-                    report: None,
-                    error: Some(format!("{err:#}")),
-                    available_bytes: None,
-                },
-            },
+                    error: diagnostic.error,
+                    available_bytes: diagnostic.available_bytes,
+                    steps: Some(diagnostic.steps),
+                }
+            }
             Ok(Envelope::Extract { id, request }) => match extract(&request) {
                 Ok(report) => Response {
                     id,
@@ -79,6 +223,7 @@ fn main() {
                     report: Some(report),
                     error: None,
                     available_bytes: None,
+                    steps: None,
                 },
                 Err(err) => Response {
                     id,
@@ -86,6 +231,7 @@ fn main() {
                     report: None,
                     error: Some(format!("{err:#}")),
                     available_bytes: None,
+                    steps: None,
                 },
             },
             Err(err) => Response {
@@ -94,6 +240,7 @@ fn main() {
                 report: None,
                 error: Some(format!("请求无效: {err}")),
                 available_bytes: None,
+                steps: None,
             },
         };
         serde_json::to_writer(&mut out, &response).ok();

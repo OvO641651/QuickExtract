@@ -119,6 +119,7 @@ struct Vault {
 #[derive(Serialize, Deserialize)]
 struct Entry {
     id: String,
+    #[serde(default)]
     label: String,
     password: String,
     last_used: u64,
@@ -280,7 +281,9 @@ pub fn command(path: &Path, name: &str, payload: Value) -> Result<Value, String>
     let mut vault = load(path)?;
     match name {
         "vault_list" => Ok(json!({
-            "entries": vault.entries.iter().map(|entry| json!({"id":entry.id,"label":entry.label,"last_used":entry.last_used})).collect::<Vec<_>>(),
+            // Desktop-only IPC: the local vault window needs plaintext for default display/search.
+            // Never emit this value in events or log it; the on-disk vault remains DPAPI-encrypted.
+            "entries": vault.entries.iter().map(|entry| json!({"id":entry.id,"label":entry.label,"password":entry.password,"last_used":entry.last_used})).collect::<Vec<_>>(),
             "auto_fill":vault.auto_fill,"ask_save":vault.ask_save,"last_id":vault.last_id
         })),
         "vault_read" => {
@@ -337,7 +340,7 @@ pub fn command(path: &Path, name: &str, payload: Value) -> Result<Value, String>
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("未命名密码 {}", &id));
+                    .unwrap_or_default();
                 vault.entries.push(Entry {
                     id: id.clone(),
                     label,
@@ -421,13 +424,22 @@ mod tests {
         );
         let reopened = command(&path, "vault_list", json!({})).unwrap();
         assert_eq!(reopened["entries"].as_array().unwrap().len(), 11);
-        let names: std::collections::HashSet<_> = reopened["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["label"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(reopened["entries"][0]["label"], "旧备注");
+        assert_eq!(reopened["entries"][0]["password"], "old-secret");
+        assert_eq!(reopened["entries"][1]["label"], "");
+        assert_eq!(reopened["entries"][1]["password"], "unique-0");
+        assert_eq!(
+            command(
+                &path,
+                "vault_update",
+                json!({"id":"old","password":"updated-old-secret"})
+            )
+            .unwrap(),
+            "old"
+        );
+        let preserved = command(&path, "vault_list", json!({})).unwrap();
+        assert_eq!(preserved["entries"][0]["label"], "旧备注");
+        assert_eq!(preserved["entries"][0]["password"], "updated-old-secret");
         assert!(command(&path, "vault_save", json!({"password":"unique-0"})).is_err());
         assert!(command(
             &path,
@@ -448,6 +460,10 @@ mod tests {
             command(&path, "vault_read", json!({"id":ids[1]})).unwrap(),
             "new-secret"
         );
+        let edited = command(&path, "vault_list", json!({})).unwrap();
+        assert_eq!(edited["entries"][2]["id"], ids[1]);
+        assert_eq!(edited["entries"][2]["label"], "renamed");
+        assert_eq!(edited["entries"][2]["password"], "new-secret");
         command(&path, "vault_delete", json!({"ids":[ids[0],"old"]})).unwrap();
         assert_eq!(
             command(&path, "vault_list", json!({})).unwrap()["entries"]
