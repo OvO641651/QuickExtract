@@ -1,4 +1,18 @@
-.batch-card { display: grid; gap: 15px; min-width: 0; }
+.batch-mode-switch { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; padding-inline: 26px; font-weight: 600; }
+.batch-mode-switch .toggle { margin-left: 0; }
+.batch-card { display: grid; gap: 15px; min-width: 0; padding: 23px 25px; }
+.batch-card > * { min-width: 0; }
+.batch-card > .section-heading { margin-bottom: 0; }
+.batch-card > .field-hint { margin-top: -9px; overflow-wrap: anywhere; }
+.batch-card > .field-label { margin-bottom: 0; }
+.batch-card .batch-mapping { min-width: 0; margin-inline: 0; }
+.batch-card .batch-mapping label { min-width: 0; overflow-wrap: anywhere; }
+.batch-card .path-input { min-width: 0; }
+.batch-card .path-input input { min-width: 0; }
+.batch-card .batch-row-output { overflow-wrap: anywhere; }
+@media (min-width: 1450px) { .batch-card { padding: 29px; } .batch-mode-switch { padding-inline: 30px; } }
+@media (max-width: 1150px) { .batch-card { padding: 19px; } .batch-mode-switch { padding-inline: 20px; } }
+@media (max-width: 650px) { .batch-card { padding: 16px; } .batch-mode-switch { padding-inline: 17px; } .batch-card .batch-mapping { padding: 10px; } .batch-card .batch-row-head { flex-wrap: wrap; } }
 .batch-card textarea, .batch-card input[type='password'], .batch-card select { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--border, #d9dfe6); border-radius: 8px; background: var(--surface, #fff); color: inherit; font: inherit; }
 .batch-card textarea { resize: vertical; }
 .batch-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

@@ -1,4 +1,4 @@
-# Verify a 0.7.1 portable ZIP without deploying it or touching user data.
+# Verify a 0.7.2 portable ZIP without deploying it or touching user data.
 # The ZIP is read-only; the only files this script creates live in its unique workspace temp directory.
 [CmdletBinding()]
 param([string]$Package)
@@ -8,7 +8,7 @@ $parent = Split-Path -Parent $workspace
 # The deployed workspace is <install>/workspace; this older checkout is a sibling of <install>.
 if (-not $Package) {
     $install = if ((Split-Path -Leaf $workspace) -ieq 'workspace') { $parent } else { Join-Path $parent 'QuickExtract' }
-    $Package = Join-Path $install 'packages\QuickExtract-0.7.1.zip'
+    $Package = Join-Path $install 'packages\QuickExtract-0.7.2.zip'
 }
 $tempRoot = Join-Path $workspace '.build-tools\temp'
 $packagePath = [IO.Path]::GetFullPath($Package)
@@ -33,7 +33,7 @@ try {
     $manifestPath = Join-Path $isolated 'portable-manifest.json'
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw 'Portable ZIP has no root portable-manifest.json' }
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cne '0.7.1') { throw 'Expected QuickExtract 0.7.1 manifest' }
+    if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cne '0.7.2') { throw 'Expected QuickExtract 0.7.2 manifest' }
     $required = @(
         'QuickExtract.exe', 'QuickExtract-Web.exe', 'LICENSE-NOTICE.md', '使用说明.txt',
         'runtime/desktop/quickextract-worker.exe',
@@ -111,13 +111,13 @@ try {
     if ([int]$state.pid -ne $launcher.Id -or [int]$state.api_pid -le 0 -or $state.url -notmatch '^http://127\.0\.0\.1:\d+$') { throw 'State file did not identify this launcher and loopback API' }
     if ($state.url -ceq 'http://127.0.0.1:18787') { throw 'Preferred-port collision failed to select a free port' }
     $health = Invoke-RestMethod -Uri ($state.url + '/api/health') -TimeoutSec 8
-    if ($health.service -cne 'quickextract' -or $health.status -cne 'ready' -or $health.worker_ready -ne $true -or $health.version -cne '0.7.1') { throw 'Isolated API did not report healthy QuickExtract 0.7.1' }
+    if ($health.service -cne 'quickextract' -or $health.status -cne 'ready' -or $health.worker_ready -ne $true -or $health.version -cne '0.7.2') { throw 'Isolated API did not report healthy QuickExtract 0.7.2' }
     New-Item -ItemType File -Path $stopFile -ErrorAction Stop | Out-Null
     if (-not $launcher.WaitForExit(10000)) { throw 'Owned Web launcher failed to exit via test stop file' }
     Start-Sleep -Milliseconds 300
     if (Get-Process -Id ([int]$state.api_pid) -ErrorAction SilentlyContinue) { $clean = $false; throw "Owned API survived launcher exit; preserving isolated files: $isolated" }
     if ($ownsPreferredPort -and -not $occupied.Server.IsBound) { throw 'Owned launcher exit affected the unrelated test listener' }
-    Write-Host "PASS: verified manifest SHA-256, root entry points, isolated Web health 0.7.1 and owned API exit: $packagePath"
+    Write-Host "PASS: verified manifest SHA-256, root entry points, isolated Web health 0.7.2 and owned API exit: $packagePath"
 } finally {
     [Environment]::SetEnvironmentVariable('QUICKEXTRACT_TEST_STATE_FILE', $priorState, 'Process')
     [Environment]::SetEnvironmentVariable('QUICKEXTRACT_TEST_STOP_FILE', $priorStop, 'Process')
