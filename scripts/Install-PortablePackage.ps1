@@ -1,9 +1,11 @@
-# Manually install an extracted QuickExtract-0.6.3.zip; no elevation, ACL changes or process termination.
+# Manually install an extracted QuickExtract-0.6.3.zip; no elevation, DACL changes or process termination.
+# -ProjectRuntime explicitly upgrades an already managed project root and labels only verified release files.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PackageDirectory,
     [string]$InstallDirectory,
-    [switch]$CreateShortcuts
+    [switch]$CreateShortcuts,
+    [switch]$ProjectRuntime
 )
 $ErrorActionPreference = 'Stop'
 $version = '0.6.3'
@@ -15,6 +17,7 @@ if ($perUserDefault) {
     $InstallDirectory = Join-Path $local 'QuickExtract\App'
 }
 if ([string]::IsNullOrWhiteSpace($InstallDirectory)) { throw 'InstallDirectory cannot be empty.' }
+if ($ProjectRuntime -and $perUserDefault) { throw '-ProjectRuntime requires an explicit -InstallDirectory.' }
 # Get-Acl omits mandatory labels and WindowsIdentity.Groups omits integrity SIDs.
 # Read the actual TokenIntegrityLevel and LABEL_SECURITY_INFORMATION, read-only.
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Portable installation requires Windows.' }
@@ -104,6 +107,27 @@ public static class QuickExtractInstallIntegrity {
 }
 '@
 }
+function Set-ManagedIntegrity([string]$path, [string]$level = 'M') {
+    # Only a manifest-validated regular file may be relabelled, never a directory or DACL.
+    $node = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if ($node.PSIsContainer -or ($node.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe managed file for integrity label: $path" }
+    & icacls.exe $path /setintegritylevel $level | Out-Null
+    $expectedRid = if ($level -ceq 'H') { 12288 } else { 8192 }
+    if ($LASTEXITCODE -ne 0 -or [QuickExtractInstallIntegrity]::FileLabelRid($path) -ne $expectedRid) {
+        throw "Could not verify $level integrity on managed file: $path"
+    }
+}
+function Assert-WorkerProbe([string]$workerPath, [string]$output) {
+    $probeLine = @{ op = 'probe_output'; id = 'install-probe'; output = $output } | ConvertTo-Json -Compress
+    $probeResponse = @($probeLine | & $workerPath 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $probeResponse.Count -ne 1) { throw "Worker probe failed: $workerPath" }
+    $probe = $probeResponse[0] | ConvertFrom-Json
+    if ($probe.id -cne 'install-probe' -or $probe.ok -ne $true) { throw "Worker cannot write the output location: $workerPath ($($probe.error))" }
+    $tokenStep = @($probe.steps | Where-Object { $_.name -ceq 'process_token' })
+    if ($tokenStep.Count -ne 1 -or $tokenStep[0].ok -ne $true -or $tokenStep[0].detail -notmatch '完整性=(?:中完整性|高完整性|系统完整性或更高)') {
+        throw "Cannot confirm an ordinary-integrity worker process: $workerPath"
+    }
+}
 function Assert-NormalIntegrity([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return }
     $node = Get-Item -LiteralPath $path -Force
@@ -160,10 +184,16 @@ $source = [IO.Path]::GetFullPath($PackageDirectory).TrimEnd('\')
 $target = [IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')
 if ($target -ieq ([IO.Path]::GetPathRoot($target)).TrimEnd('\')) { throw 'Choose a dedicated installation directory, not a drive root' }
 if ($source -ieq $target -or $target.StartsWith($source + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Package directory must be independent of the installation' }
-# Existing ancestors must be ordinary, normal-integrity locations. Never repair ACLs in an installer.
+# Existing ancestors normally must be ordinary, normal-integrity locations.
+# Project mode is restricted below to an existing managed project root; its existing low labels stay intact.
 $ancestor = $target
 while ($ancestor) {
-    Assert-NormalIntegrity $ancestor
+    if ($ProjectRuntime) {
+        if (Test-Path -LiteralPath $ancestor) {
+            $node = Get-Item -LiteralPath $ancestor -Force
+            if ($node.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked installation path: $ancestor" }
+        }
+    } else { Assert-NormalIntegrity $ancestor }
     $nextAncestor = Split-Path -Parent $ancestor
     if (-not $nextAncestor -or $nextAncestor -ieq $ancestor) { break }
     $ancestor = $nextAncestor
@@ -181,6 +211,13 @@ Assert-OrdinaryDirectory $source
 if ($sourceInWork -or $sourceInPublish) { Assert-OrdinaryDirectory $work }
 if ($sourceInPublish) { Assert-OrdinaryDirectory $sourceParent }
 $new = Read-Manifest $source
+# Launcher integrity must match the invocation context: a High Explorer cannot host WebView2 from an M-labelled launcher.
+# A mandatory label is a ceiling, not an elevation request.
+$launcherLevel = if ([QuickExtractInstallIntegrity]::ProcessRid() -ge 12288) { 'H' } else { 'M' }
+function Get-ManagedLabel([string]$entry) {
+    if ($ProjectRuntime -and $entry -in @('QuickExtract.exe', 'QuickExtract-Web.exe')) { return $launcherLevel }
+    return 'M'
+}
 if ($new.version -cne $version) { throw "Expected package version $version" }
 $expected = @{'portable-manifest.json' = $true}
 foreach ($item in @($new.files)) { $expected[[string]$item.path] = $true }
@@ -199,11 +236,25 @@ if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
     New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
 }
 Assert-OrdinaryDirectory $parent
-Assert-NormalIntegrity $parent
+if (-not $ProjectRuntime) { Assert-NormalIntegrity $parent }
 Assert-OrdinaryDirectory $target
 Assert-OrdinaryDirectory $work
 $old = $null
 if (Test-Path -LiteralPath (Join-Path $target 'portable-manifest.json')) { $old = Read-Manifest $target }
+if ($ProjectRuntime) {
+    if (-not (Test-Path -LiteralPath $target -PathType Container) -or -not $old) { throw '-ProjectRuntime requires an existing, valid managed portable installation.' }
+    $projectWorkspace = Join-Path $target 'workspace'
+    Assert-OrdinaryDirectory $projectWorkspace
+    if (-not (Test-Path -LiteralPath $projectWorkspace -PathType Container) -or
+        -not (Test-Path -LiteralPath (Join-Path $projectWorkspace 'scripts\Build-Release.ps1') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $projectWorkspace 'scripts\Install-PortablePackage.ps1') -PathType Leaf)) {
+        throw '-ProjectRuntime requires an existing project workspace with build and installer scripts.'
+    }
+    foreach ($scriptName in @('Build-Release.ps1', 'Install-PortablePackage.ps1')) {
+        $scriptFile = Get-Item -LiteralPath (Join-Path $projectWorkspace "scripts\$scriptName") -Force
+        if ($scriptFile.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked workspace script: $($scriptFile.FullName)" }
+    }
+}
 $previous = @{}
 if ($old) { foreach ($item in @($old.files)) { $previous[[string]$item.path] = $item } }
 $next = @{}
@@ -212,15 +263,15 @@ foreach ($item in @($new.files)) {
     $p = [string]$item.path
     $existing = Join-Path $target ($p.Replace('/', '\'))
     if ((Test-Path -LiteralPath $existing) -and -not $previous.ContainsKey($p)) { throw "Existing user content would be overwritten: $existing" }
-    Assert-NormalIntegrity $existing
+    if (-not $ProjectRuntime) { Assert-NormalIntegrity $existing }
 }
 # Low-integrity source files are copied, never moved, so staging inherits the target ACL.
-if ($old) {
+if ($old -and -not $ProjectRuntime) {
     foreach ($p in $previous.Keys) { Assert-NormalIntegrity (Join-Path $target ($p.Replace('/', '\'))) }
 }
 # An ordinary-user install must not leave an existing low-integrity runtime behind.
 foreach ($folder in @($work, (Join-Path $target 'runtime'), (Join-Path $target 'runtime\desktop'), (Join-Path $target 'runtime\web'))) {
-    Assert-NormalIntegrity $folder
+    if (-not $ProjectRuntime) { Assert-NormalIntegrity $folder }
 }
 # Validate existing ancestors for every installed path and refuse junctions and user files.
 foreach ($p in @($next.Keys) + @($previous.Keys)) {
@@ -241,9 +292,28 @@ try {
 } catch {
     throw "Application files are in use or inaccessible; close the application and retry. $($_.Exception.Message)"
 } finally { foreach ($lock in $locks) { $lock.Dispose() } }
-$transaction = Join-Path $work ('.qe-update-' + [guid]::NewGuid().ToString('N'))
+# Never execute a staged worker from the low-labelled project .work tree.
+# An ordinary-user profile staging directory is independent of the project root.
+$transactionParent = $work
+if ($ProjectRuntime) {
+    $localStage = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if ([string]::IsNullOrWhiteSpace($localStage)) { throw 'LocalAppData unavailable for safe project staging.' }
+    $transactionParent = Join-Path $localStage 'QuickExtract\InstallStaging'
+    $stageAncestor = $transactionParent
+    while ($stageAncestor) {
+        Assert-NormalIntegrity $stageAncestor
+        $stageNext = Split-Path -Parent $stageAncestor
+        if (-not $stageNext -or $stageNext -ieq $stageAncestor) { break }
+        $stageAncestor = $stageNext
+    }
+    New-Item -ItemType Directory -Path $transactionParent -Force | Out-Null
+    Assert-NormalIntegrity $transactionParent
+}
+$transaction = Join-Path $transactionParent ('.qe-update-' + [guid]::NewGuid().ToString('N'))
 $incoming = Join-Path $transaction 'incoming'
-$backup = Join-Path $transaction 'backup'
+# Keep old-file backup on the target volume so moves preserve original security labels.
+# Never execute anything from this backup or from project .work.
+$backup = if ($ProjectRuntime) { Join-Path $work ('.qe-backup-' + [guid]::NewGuid().ToString('N')) } else { Join-Path $transaction 'backup' }
 $created = [System.Collections.Generic.List[string]]::new()
 $saved = [System.Collections.Generic.List[string]]::new()
 $committed = $false
@@ -257,24 +327,22 @@ try {
         New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $source $p) -Destination $file -ErrorAction Stop
         if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine ([string]$item.sha256)) { throw "Staged file changed: $file" }
+        if ($ProjectRuntime) { Set-ManagedIntegrity $file (Get-ManagedLabel ([string]$item.path)) }
     }
     Copy-Item -LiteralPath (Join-Path $source 'portable-manifest.json') -Destination (Join-Path $incoming 'portable-manifest.json') -ErrorAction Stop
+    if ($ProjectRuntime) { Set-ManagedIntegrity (Join-Path $incoming 'portable-manifest.json') }
     foreach ($item in @(Get-ChildItem -LiteralPath $incoming -File -Recurse -Force)) { Assert-NormalIntegrity $item.FullName }
+    # Re-read verified files after labelling, before executing any staged binary.
+    $stagedManifest = Read-Manifest $incoming
+    if ($stagedManifest.version -cne $version) { throw 'Staged manifest changed.' }
     foreach ($binary in @('QuickExtract.exe', 'QuickExtract-Web.exe', 'runtime\web\quickextract-api.exe', 'runtime\desktop\quickextract-worker.exe')) {
         $binaryPath = Join-Path $incoming $binary
         $binaryVersion = (Get-Item -LiteralPath $binaryPath).VersionInfo.ProductVersion
         if ($binaryVersion -and $binaryVersion -notlike "$version*") { throw "Staged program version mismatch: $binaryPath ($binaryVersion)" }
     }
-    # Run the staged worker's non-destructive probe before touching installed files.
-    $workerPath = Join-Path $incoming 'runtime\desktop\quickextract-worker.exe'
-    $probeLine = @{ op = 'probe_output'; id = 'install-probe'; output = $incoming } | ConvertTo-Json -Compress
-    $probeResponse = @($probeLine | & $workerPath 2>$null)
-    if ($LASTEXITCODE -ne 0 -or $probeResponse.Count -ne 1) { throw 'Staged worker probe failed; installation was not changed.' }
-    $probe = $probeResponse[0] | ConvertFrom-Json
-    if ($probe.id -cne 'install-probe' -or $probe.ok -ne $true) { throw "Staged worker reports an unwritable installation location: $($probe.error)" }
-    $tokenStep = @($probe.steps | Where-Object { $_.name -ceq 'process_token' })
-    if ($tokenStep.Count -ne 1 -or $tokenStep[0].ok -ne $true -or $tokenStep[0].detail -notmatch '完整性=(?:中完整性|高完整性|系统完整性或更高)') {
-        throw 'Cannot confirm an ordinary-integrity worker process; do not install from a low-integrity session.'
+    # Probe both distinct worker entry points before touching the installed files.
+    foreach ($worker in @('runtime\desktop\quickextract-worker.exe', 'runtime\web\quickextract-worker.exe')) {
+        Assert-WorkerProbe (Join-Path $incoming $worker) $incoming
     }
     if (-not (Test-Path -LiteralPath $target)) { New-Item -ItemType Directory -Path $target | Out-Null }
     # Move old managed files, including obsolete paths, into the transaction before new files.
@@ -293,6 +361,8 @@ try {
         if (Test-Path -LiteralPath $dest) { throw "Unregistered install conflict: $dest" }
         Move-Item -LiteralPath (Join-Path $incoming ($p.Replace('/', '\'))) -Destination $dest -ErrorAction Stop
         $created.Add($p)
+        if ($ProjectRuntime) { Set-ManagedIntegrity $dest (Get-ManagedLabel $p) }
+        if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ine ([string]$item.sha256)) { throw "Installed file changed: $dest" }
     }
     $manifestPath = Join-Path $target 'portable-manifest.json'
     if ($old) {
@@ -302,6 +372,18 @@ try {
     } elseif (Test-Path -LiteralPath $manifestPath) { throw "Unregistered install conflict: $manifestPath" }
     Move-Item -LiteralPath (Join-Path $incoming 'portable-manifest.json') -Destination $manifestPath -ErrorAction Stop
     $created.Add('portable-manifest.json')
+    if ($ProjectRuntime) { Set-ManagedIntegrity $manifestPath }
+    # Re-read all installed hashes and labels after relocation; failure rolls back managed files.
+    $installedManifest = Read-Manifest $target
+    if ($installedManifest.version -cne $version) { throw 'Installed version changed.' }
+    if ($ProjectRuntime) {
+        foreach ($item in @($installedManifest.files)) {
+            $installedPath = Join-Path $target (([string]$item.path).Replace('/', '\'))
+            $expectedRid = if ((Get-ManagedLabel ([string]$item.path)) -ceq 'H') { 12288 } else { 8192 }
+            if ([QuickExtractInstallIntegrity]::FileLabelRid($installedPath) -ne $expectedRid) { throw "Installed managed integrity changed: $installedPath" }
+        }
+        if ([QuickExtractInstallIntegrity]::FileLabelRid($manifestPath) -ne 8192) { throw "Installed manifest integrity changed: $manifestPath" }
+    }
     $committed = $true
     Write-Host "Installed QuickExtract $version in $target; workspace, data and packages were untouched."
 } catch {
@@ -334,6 +416,11 @@ try {
         $remaining = @(Get-ChildItem -LiteralPath $backup -Recurse -File -Force -ErrorAction SilentlyContinue)
         if ($committed) { Remove-Item -LiteralPath $transaction -Recurse -Force -ErrorAction Stop }
         elseif ($remaining.Count -eq 0) { Remove-Item -LiteralPath $transaction -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($ProjectRuntime -and (Test-Path -LiteralPath $backup)) {
+        $remaining = @(Get-ChildItem -LiteralPath $backup -Recurse -File -Force -ErrorAction SilentlyContinue)
+        if ($committed) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction Stop }
+        elseif ($remaining.Count -eq 0) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 # Optional normal-user Start Menu entries; never overwrite an existing personal shortcut.

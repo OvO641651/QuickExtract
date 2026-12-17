@@ -1,6 +1,6 @@
 # Build and publish the portable package into a local installation without touching user runtime data.
 [CmdletBinding()]
-param([string]$InstallDirectory)
+param([string]$InstallDirectory, [switch]$ProjectRuntime)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $PSBoundParameters.ContainsKey('InstallDirectory')) {
@@ -10,6 +10,7 @@ if (-not $PSBoundParameters.ContainsKey('InstallDirectory')) {
     $InstallDirectory = Split-Path -Parent $projectRoot
 }
 if ([string]::IsNullOrWhiteSpace($InstallDirectory)) { throw 'InstallDirectory cannot be empty.' }
+if ($ProjectRuntime -and (Split-Path -Leaf $projectRoot) -cne 'workspace') { throw '-ProjectRuntime requires a project source directory named workspace.' }
 $target = [IO.Path]::GetFullPath($InstallDirectory)
 $source = [IO.Path]::GetFullPath($projectRoot)
 if ($target.TrimEnd('\') -ieq ([IO.Path]::GetPathRoot($target)).TrimEnd('\')) {
@@ -18,12 +19,18 @@ if ($target.TrimEnd('\') -ieq ([IO.Path]::GetPathRoot($target)).TrimEnd('\')) {
 if ($target.TrimEnd('\') -ieq $source.TrimEnd('\') -or $target.StartsWith($source.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'InstallDirectory cannot be the source project or inside it.'
 }
+if ($ProjectRuntime -and $target.TrimEnd('\') -ine (Split-Path -Parent $source).TrimEnd('\')) {
+    throw '-ProjectRuntime only accepts this source workspace parent as the project installation root.'
+}
+if ($ProjectRuntime -and -not (Test-Path -LiteralPath (Join-Path $target 'portable-manifest.json') -PathType Leaf)) {
+    throw '-ProjectRuntime requires an existing managed portable installation.'
+}
 if (Test-Path -LiteralPath $target) {
     $node = Get-Item -LiteralPath $target -Force
     if (-not $node.PSIsContainer -or ($node.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Unsafe installation directory: $target"
     }
-    if ((Get-Acl -LiteralPath $target -ErrorAction Stop).Sddl -match '\(ML;[^)]*;;;LW\)') {
+    if (-not $ProjectRuntime -and (Get-Acl -LiteralPath $target -ErrorAction Stop).Sddl -match '\(ML;[^)]*;;;LW\)') {
         throw "Low-integrity target: $target. Use an independent ordinary-user location such as LocalAppData\\QuickExtract\\App; do not change permissions."
     }
 }
@@ -72,7 +79,7 @@ try {
         try {
             Move-Item -LiteralPath $candidate -Destination $finalZip -ErrorAction Stop
             # The installer validates inputs and rolls back managed files if installation fails.
-            & (Join-Path $PSScriptRoot 'Install-PortablePackage.ps1') -PackageDirectory $unpacked -InstallDirectory $target
+            & (Join-Path $PSScriptRoot 'Install-PortablePackage.ps1') -PackageDirectory $unpacked -InstallDirectory $target -ProjectRuntime:$ProjectRuntime
             if (-not $?) { throw 'Install-PortablePackage.ps1 failed.' }
         } catch {
             if (Test-Path -LiteralPath $finalZip) { Remove-Item -LiteralPath $finalZip -Force -ErrorAction Stop }

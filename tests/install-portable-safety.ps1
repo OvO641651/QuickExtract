@@ -39,12 +39,32 @@ try {
     & $installer -PackageDirectory $new -InstallDirectory $target
     if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -cne 'personal-data') { throw 'Installer changed user data' }
     if ((Get-Content -LiteralPath (Join-Path $target 'portable-manifest.json') -Raw | ConvertFrom-Json).version -cne '0.6.3') { throw 'Old-package upgrade did not commit' }
+    # Project mode is opt-in and must reject a normal installation without a project workspace.
+    try { & $installer -PackageDirectory $new -InstallDirectory $target -ProjectRuntime; throw 'Project mode accepted a non-project install' }
+    catch { if ($_.Exception.Message -eq 'Project mode accepted a non-project install') { throw } }
+    # Exercise project mode only inside an isolated copy; never change the real project root.
+    $projectTarget = Join-Path $case 'project install'
+    New-Item -ItemType Directory -Path $projectTarget | Out-Null
+    Copy-Item -Path (Join-Path $prior '*') -Destination $projectTarget -Recurse -Force
+    $projectScripts = Join-Path $projectTarget 'workspace\scripts'
+    New-Item -ItemType Directory -Path $projectScripts -Force | Out-Null
+    'test workspace' | Set-Content -LiteralPath (Join-Path $projectScripts 'Build-Release.ps1')
+    'test workspace' | Set-Content -LiteralPath (Join-Path $projectScripts 'Install-PortablePackage.ps1')
+    $projectData = Join-Path $projectTarget 'data'
+    New-Item -ItemType Directory -Path $projectData | Out-Null
+    'do-not-touch' | Set-Content -LiteralPath (Join-Path $projectData 'sentinel.txt')
+    & $installer -PackageDirectory $new -InstallDirectory $projectTarget -ProjectRuntime
+    if ((Get-Content -LiteralPath (Join-Path $projectTarget 'data\sentinel.txt') -Raw).Trim() -cne 'do-not-touch' -or
+        (Get-Content -LiteralPath (Join-Path $projectScripts 'Build-Release.ps1') -Raw).Trim() -cne 'test workspace') {
+        throw 'Project runtime upgrade changed data or workspace'
+    }
+    if ((Get-Content -LiteralPath (Join-Path $projectTarget 'portable-manifest.json') -Raw | ConvertFrom-Json).version -cne '0.6.3') { throw 'Project runtime upgrade did not commit' }
     # A file in the target path is never a valid installation directory.
     $blocked = Join-Path $unsafe 'occupied'
     New-Item -ItemType File -Path $blocked | Out-Null
     try { & $installer -PackageDirectory $new -InstallDirectory $blocked; throw 'Installer accepted an unsafe target' }
     catch { if ($_.Exception.Message -eq 'Installer accepted an unsafe target') { throw } }
-    Write-Host 'PASS: isolated paths with spaces, real 0.6.2 upgrade, user data preserved, unsafe target rejected.'
+    Write-Host 'PASS: isolated paths with spaces, real 0.6.2 upgrade, project opt-in, user data preserved, unsafe target rejected.'
     $clean = $true
 } finally {
     if ($clean -and (Test-Path -LiteralPath $case)) { Remove-Item -LiteralPath $case -Recurse -Force -ErrorAction Stop }

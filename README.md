@@ -26,11 +26,13 @@
 .\tests\portable-layout.ps1 -Package '<0.6.3 ZIP 路径>'
 ```
 
-发布构建须经用户确认后执行 `scripts/Publish-Local.ps1`；它会在工作区内构建，并在部署根生成 ZIP 和更新程序，不是只读验证命令。仅打包工作区的现有 release 产物可调用 `scripts/New-PortablePackage.ps1`（默认输出在工作区 `release/packages`），需明确区分临时输出与正式发布位置。
+发布构建须经用户确认后执行 `scripts/Publish-Local.ps1`；它会在工作区内构建，并在部署根生成 ZIP 和更新程序，不是只读验证命令。已有便携清单和 `workspace` 的项目根若采用低完整性目录，必须**显式**传 `-ProjectRuntime` 才能原地更新 0.6.3 正式受管组件；脚本只对清单中校验过的发布文件设置并复核完整性标签：两个根入口在高完整性调用进程下标记 H、普通调用进程下标记 M（标签仅设运行上限，**不提权**）；worker、API、7-Zip 等其余受管文件标记 M。不递归修改项目根、`workspace`、`data`、未知文件或 DACL；只在 `.work` 下创建并清理本次事务备份，失败且无法完整回滚时保留备份供人工恢复。普通安装仍默认拒绝低完整性目标。仅打包工作区的现有 release 产物可调用 `scripts/New-PortablePackage.ps1`（默认输出在工作区 `release/packages`），需明确区分临时输出与正式发布位置。
 
-普通用户推荐将 ZIP 解压在与当前低完整性部署无关的普通目录，用正常权限 PowerShell 运行 `scripts/Install-PortablePackage.ps1 -PackageDirectory '<解压目录>'`，默认目标为当前用户 `%LOCALAPPDATA%\QuickExtract\App`；可显式传 `-InstallDirectory '<独立目录>'`，可选 `-CreateShortcuts` 添加当前用户开始菜单入口。不要直接复制或搬移带低完整性标记的旧 EXE，不要更改 Windows ACL 或提权。安装器拒绝异常低完整性进程/目标及不安全链接，检测暂存 worker 输出探测并核对清单，安装失败回滚受管文件，保留 data、workspace 和未知用户文件。安装前先退出应用并备份，确认 ZIP 与程序、API 的版本一致。旧 `E:\QuickExtract` 部署保留原样，未经用户明确确认不得执行本地发布。
+本项目的主要部署方式是在 `E:\QuickExtract` 原地更新，桌面入口 `E:\QuickExtract\QuickExtract.exe` 与网页入口 `E:\QuickExtract\QuickExtract-Web.exe` 均保留在项目根。原地项目更新须先退出桌面和网页端、备份数据、独立隔离测试包，并在用户确认后运行 `scripts/Publish-Local.ps1 -ProjectRuntime`（仅当源码目录名为 `workspace` 时默认指向其父目录）；已有验证过的包也可通过 `scripts/Install-PortablePackage.ps1 -PackageDirectory '<解压目录>' -InstallDirectory 'E:\QuickExtract' -ProjectRuntime` 安装。不要直接复制或搬移带低完整性标记的旧 EXE，不要修改项目根 ACL 或提权；安装器拒绝低完整性进程及不安全链接，核对清单、运行双 worker 探针，失败时回滚受管文件，保留 data、workspace 和未知用户文件。
 
-部署目录例如独立的 `%LOCALAPPDATA%\QuickExtract\App`（正式源码工作区为 `E:\QuickExtract\workspace`）；两种入口都在部署根目录。下图仅展示旧部署根 `E:\QuickExtract` 的布局示例，新的独立用户安装目录不包含工作区和既有 packages：
+独立安装仅作为备选：将 ZIP 解压在与项目根无关的普通目录，用正常权限 PowerShell 运行 `scripts/Install-PortablePackage.ps1 -PackageDirectory '<解压目录>'`，默认目标为当前用户 `%LOCALAPPDATA%\QuickExtract\App`；也可指定 `-InstallDirectory '<独立目录>'`，可选 `-CreateShortcuts`。默认安装模式仍拒绝低完整性目标。安装前确认 ZIP 与程序、API 的版本一致。每次更新都应完成构建、隔离测试及验收后 `git push origin main`，并核验远端确有本次更新；若找不到仓库或无法核验，及时说明，不得声称已推送。GitHub Release 的发布另议；版本号 0.6.3 不代表已公开发布。多层压缩细节见 [多层压缩设计](docs/MULTILAYER-COMPRESSION.md)。
+
+主要部署根目录为 `E:\QuickExtract`，源码工作区为其下的 `E:\QuickExtract\workspace`；桌面、网页双入口均在部署根。下图展示当前项目根布局；备选的独立用户安装目录不包含工作区和既有 packages：
 
 ```text
 E:\QuickExtract\
@@ -57,7 +59,7 @@ E:\QuickExtract\
 
 白名单清单仅登记发布必需的程序、引擎与网页静态资源以及许可证说明，不包含任何运行时生成的数据。源码工作区内 `scripts/dev/Start-Desktop.bat`、`scripts/dev/Start-Web.bat`、`.build-tools/` 和构建缓存也不属于便携包；ZIP 不包含部署根的 `data/`、`.work/`、`workspace/`、`packages/`、密码库或用户文件。已有用户数据应保留在原位，不能通过清理发布文件间接删除。启动器只管理其自己启动的子进程，不清理其他实例或用户进程。
 
-如需在本机部署，**由用户确认目标后**运行 `scripts/Publish-Local.ps1`；仅当源码目录名称恰为 `workspace` 时，默认部署目标才是它的**父目录**，即 `E:\QuickExtract\workspace` 的父目录 `E:\QuickExtract`。其他工作区必须显式传入 `-InstallDirectory`。该脚本会写到工作区外，请勿误当作仅检查 ZIP 的测试。先退出对应应用并备份数据，再由用户决定是否实际部署；清单校验与离线隔离测试可先在工作区完成。
+在本项目根执行原地部署，**须先由用户确认目标**，再运行 `scripts/Publish-Local.ps1 -ProjectRuntime`；源码目录名称恰为 `workspace` 时默认目标为其父目录 `E:\QuickExtract`，其他工作区不得使用项目原地模式。该脚本会写到工作区外，不是只读验包命令；先退出应用并备份数据，清单校验和隔离测试可先在工作区完成。
 
 ## 目录结构
 
