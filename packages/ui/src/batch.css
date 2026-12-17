@@ -1,0 +1,24 @@
+.batch-card { display: grid; gap: 15px; min-width: 0; }
+.batch-card textarea, .batch-card input[type='password'], .batch-card select { box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--border, #d9dfe6); border-radius: 8px; background: var(--surface, #fff); color: inherit; font: inherit; }
+.batch-card textarea { resize: vertical; }
+.batch-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.batch-mapping { display: grid; gap: 8px; border: 1px solid #d9dfe6; border-radius: 9px; padding: 10px 14px 14px; }
+.batch-mapping label { display: flex; gap: 9px; align-items: center; }
+.batch-list-heading { display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
+.batch-list-heading button, .batch-row-actions button { border: 0; background: transparent; color: #385f9f; cursor: pointer; }
+.batch-row { display: grid; gap: 9px; border: 1px solid #d9dfe6; border-radius: 10px; padding: 14px; overflow-wrap: anywhere; }
+.batch-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.batch-row-head strong { min-width: 0; overflow-wrap: anywhere; }
+.batch-row-head span { white-space: nowrap; }
+.batch-row-output { font-size: .9em; }
+.batch-row-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+.batch-row-actions button:disabled { opacity: .4; cursor: not-allowed; }
+.batch-options { display: grid; gap: 12px; padding: 12px; border: 1px solid #d9dfe6; border-radius: 10px; }
+.batch-options summary { cursor: pointer; font-weight: 700; }
+.batch-options > label, .batch-limits label { display: grid; gap: 6px; margin-top: 10px; }
+.batch-options .batch-inline-switch, .batch-inline-switch { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.batch-options input[type='number'] { padding: 8px; border: 1px solid #d9dfe6; border-radius: 7px; max-width: 170px; }
+.batch-limits { display: flex; flex-wrap: wrap; gap: 16px; }
+.batch-drop { border: 2px dashed #ccd8e5; border-radius: 12px; padding: 20px; text-align: center; }
+.batch-drop.dragging { border-color: #5679bb; background: #eff5ff; }
+.batch-drop button { margin: 4px; }

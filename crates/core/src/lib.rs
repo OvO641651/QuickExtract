@@ -1,4 +1,5 @@
 pub mod organize;
+pub mod move_batch;
 pub mod codec;
 pub mod compress;
 pub mod split;

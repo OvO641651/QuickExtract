@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod vault;
+mod move_paths;
 
-use quickextract_core::organize::{self, Options, Plan};
+use quickextract_core::{move_batch, organize::{self, Options, Plan}};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -29,6 +30,20 @@ type Tasks = Mutex<HashMap<String, Task>>;
 struct Organizer {
     preview: Arc<Mutex<Option<(String, Plan)>>>,
     operation: Arc<Mutex<()>>,
+}
+const MOVE_PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
+struct MovePreview {
+    token: String,
+    plan: move_batch::Plan,
+    rows: Vec<move_paths::BatchPathRow>,
+    expires: Instant,
+}
+#[derive(Default)]
+struct Mover {
+    preview: Arc<Mutex<Option<MovePreview>>>,
+    operation: Arc<Mutex<()>>,
+    cancel: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
 }
 #[derive(Default)]
 struct Activity {
@@ -635,6 +650,170 @@ async fn organize_recover(
     .map_err(|e| e.to_string())?
 }
 
+fn move_token() -> Result<String, String> {
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|e| e.to_string())?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn move_journal(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let directory = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    for parent in directory.ancestors().filter(|parent| !parent.as_os_str().is_empty()) {
+        match fs::symlink_metadata(parent) {
+            Ok(metadata) => {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 || !metadata.is_dir() {
+                    return Err("移动恢复目录包含链接、重解析点或非目录".into());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    for parent in directory.ancestors().filter(|parent| !parent.as_os_str().is_empty()) {
+        use std::os::windows::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
+        if metadata.file_attributes() & 0x400 != 0 || !metadata.is_dir() {
+            return Err("移动恢复目录包含链接、重解析点或非目录".into());
+        }
+    }
+    Ok(directory.join("move-recovery.json"))
+}
+
+fn move_rows(options: &move_batch::Options) -> Vec<move_paths::BatchPathRow> {
+    options.rows.iter().map(|row| move_paths::BatchPathRow {
+        input: row.input.clone(), output: row.output.clone(),
+    }).collect()
+}
+
+#[tauri::command]
+async fn validate_batch_paths(rows: Vec<move_paths::BatchPathRow>) -> Vec<String> {
+    let count = rows.len();
+    let root = project_directory();
+    tauri::async_runtime::spawn_blocking(move || {
+        match root {
+            Ok(root) => move_paths::validate(rows, Some(&root), false),
+            Err(error) => vec![error; rows.len()],
+        }
+    }).await.unwrap_or_else(|error| vec![error.to_string(); count])
+}
+
+#[tauri::command]
+async fn move_preview(
+    options: move_batch::Options,
+    state: State<'_, Mover>,
+    activity: State<'_, Arc<Activity>>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let operation = state.operation.clone();
+    let saved = state.preview.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        let _lock = operation.try_lock().map_err(|_| "移动任务正在运行")?;
+        *saved.lock().map_err(|_| "移动预览暂时不可用")? = None;
+        let root = project_directory()?;
+        let failures = move_paths::validate(move_rows(&options), Some(&root), true);
+        if let Some((index, message)) = failures.iter().enumerate().find(|(_, error)| !error.is_empty()) {
+            return Err(format!("第 {} 行: {message}", index + 1));
+        }
+        let rows = move_rows(&options);
+        let journal = move_journal(&app)?;
+        if move_paths::overlaps_protected(&rows, &journal) {
+            return Err("移动目录与恢复日志或其父目录交叉".into());
+        }
+        let plan = move_batch::preview(&options).map_err(|e| e.to_string())?;
+        let token = move_token()?;
+        let mut result = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+        result["token"] = json!(token);
+        *saved.lock().map_err(|_| "移动预览暂时不可用")? = Some(MovePreview {
+            token, plan, rows, expires: Instant::now() + MOVE_PREVIEW_TTL,
+        });
+        Ok(result)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn move_execute(
+    token: String,
+    state: State<'_, Mover>,
+    activity: State<'_, Arc<Activity>>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let operation = state.operation.clone();
+    let preview = state.preview.clone();
+    let cancel = state.cancel.clone();
+    let running = state.running.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        let _lock = operation.try_lock().map_err(|_| "移动任务正在运行")?;
+        let (plan, rows) = {
+            let mut saved = preview.lock().map_err(|_| "移动预览暂时不可用")?;
+            if saved.as_ref().is_none_or(|entry| entry.token != token || Instant::now() >= entry.expires) {
+                *saved = None;
+                return Err("移动预览令牌无效或已过期，请重新预览".into());
+            }
+            let entry = saved.take().ok_or("请先预览移动任务")?;
+            (entry.plan, entry.rows)
+        };
+        let journal = move_journal(&app)?;
+        let root = project_directory()?;
+        let failures = move_paths::validate(rows.clone(), Some(&root), true);
+        if let Some((index, message)) = failures.iter().enumerate().find(|(_, error)| !error.is_empty()) {
+            return Err(format!("第 {} 行: {message}", index + 1));
+        }
+        if move_paths::overlaps_protected(&rows, &journal) {
+            return Err("移动目录与恢复日志或其父目录交叉".into());
+        }
+        cancel.store(false, Ordering::Release);
+        running.store(true, Ordering::Release);
+        struct Running(Arc<AtomicBool>);
+        impl Drop for Running { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
+        let _running = Running(running);
+        move_batch::execute(&plan, &journal, &cancel)
+            .map(|summary| json!(summary)).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn move_cancel(state: State<'_, Mover>) -> Result<(), String> {
+    if !state.running.load(Ordering::Acquire) { return Err("当前没有运行中的移动任务".into()); }
+    state.cancel.store(true, Ordering::Release);
+    Ok(())
+}
+
+async fn move_restore(
+    state: State<'_, Mover>,
+    activity: State<'_, Arc<Activity>>,
+    app: tauri::AppHandle,
+    undo: bool,
+) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let operation = state.operation.clone();
+    let preview = state.preview.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        let _lock = operation.try_lock().map_err(|_| "移动任务正在运行")?;
+        *preview.lock().map_err(|_| "移动预览暂时不可用")? = None;
+        let journal = move_journal(&app)?;
+        (if undo { move_batch::undo(&journal) } else { move_batch::recover(&journal) })
+            .map(|summary| json!(summary)).map_err(|e| e.to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn move_undo(state: State<'_, Mover>, activity: State<'_, Arc<Activity>>, app: tauri::AppHandle) -> Result<Value, String> {
+    move_restore(state, activity, app, true).await
+}
+#[tauri::command]
+async fn move_recover(state: State<'_, Mover>, activity: State<'_, Arc<Activity>>, app: tauri::AppHandle) -> Result<Value, String> {
+    move_restore(state, activity, app, false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,6 +907,7 @@ fn main() {
             operation: Mutex::new(()),
         })
         .manage(Organizer::default())
+        .manage(Mover::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let directory = data_directory()
@@ -754,7 +934,13 @@ fn main() {
             vault_used,
             organize_preview,
             organize_execute,
-            organize_recover
+            organize_recover,
+            validate_batch_paths,
+            move_preview,
+            move_execute,
+            move_cancel,
+            move_undo,
+            move_recover
         ])
         .run(tauri::generate_context!())
         .expect("启动快速解压失败");

@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-api"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "bytes",

@@ -2462,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -2479,8 +2479,9 @@ dependencies = [
 
 [[package]]
 name = "quickextract-desktop"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
+ "getrandom 0.4.4",
  "quickextract-core",
  "serde",
  "serde_json",

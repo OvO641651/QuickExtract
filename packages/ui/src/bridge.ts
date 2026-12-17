@@ -52,6 +52,14 @@ export function createBridge(mode: Mode) {
     async pickDirectory() {
       return open({ directory: true, multiple: false, title: '选择文件夹' });
     },
+    async pickDirectories(): Promise<string[]> {
+      const selected = await open({ directory: true, multiple: true, title: '选择多个文件夹' });
+      return typeof selected === 'string' ? [selected] : selected || [];
+    },
+    validateBatchPaths(rows: { input: string; output: string }[]): Promise<string[]> {
+      if (mode !== 'desktop') throw new Error('网页模式不支持本地绝对路径校验');
+      return invoke('validate_batch_paths', { rows });
+    },
     async pickFiles() {
       const selected = await open({ directory: false, multiple: true, title: '选择素材文件' });
       return typeof selected === 'string' ? [selected] : selected || [];

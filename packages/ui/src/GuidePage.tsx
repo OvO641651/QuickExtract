@@ -16,13 +16,13 @@ export function GuidePage({ mode }: { mode: Mode }) {
     { title: '保存结果并重新解压', text: mode === 'desktop' ? '任务完成后在输出目录查看归档、可选中间层与分卷；解压时选择含完整分卷组的目录，按外到内逐行填入密码。' : '任务完成后逐个下载卷和清单到同一个目录；支持授权浏览器输出文件夹后逐卷保存。解压分卷请一次上传完整卷与清单；不能依赖浏览器默认下载目录自动写盘。' }
   ];
   const organize = mode === 'desktop' ? [
-    { title: '选择需要整理的目录', text: '打开目录整理页，选择源目录及原地整理或目标目录。操作前先确认目录是否包含需要保留的内容。' },
-    { title: '选择规则并预览', text: '选择智能整理、全部提升或仅清理空目录，按需要设置同名冲突及空目录清理。预览会列出拟移动项目和冲突。' },
-    { title: '确认执行或恢复', text: '确认预览无误后才执行移动。若需撤销上一轮整理，可使用恢复上次整理并检查结果。' }
+    { title: '选择三个工作方式', text: '「原目录整理」保留旧版的原地整理和恢复功能；「快速移动」保持目录结构；「整理后移动」支持智能整理或全部提升。' },
+    { title: '选择来源和目标并配置规则', text: '默认只移动源目录内容。可以批量添加来源、粘贴多行或 Excel 来源与目标映射，使用统一或逐一目标，选择文件类型、包含/排除规则和重命名/跳过冲突。桌面模板在本地保存源/目标路径与规则，加载后须重新核对路径。' },
+    { title: '先预览，再确认执行', text: '开始后先查看逐项移动和冲突清单，确认后才修改文件。可取消处理、撤销上一轮移动或尝试恢复中断的操作；清理空目录默认关闭。' }
   ] : [
-    { title: '添加待整理文件', text: '在网页整理页选择文件或文件夹，也可拖放目录；确认选中数量与路径。' },
-    { title: '选择整理规则', text: '根据页面提示配置分类与冲突规则，先查看文件清单，避免覆盖已有文件。' },
-    { title: '下载整理结果', text: '浏览器不能直接修改本地目录；网页整理完成后下载结果，在本机确认内容后再保存。' }
+    { title: '选择三个工作方式', text: '「原目录整理」支持授权单目录本地整理或上传后下载 ZIP。「快速移动」和「整理后移动」需要浏览器分别授权每组来源与目标文件夹。' },
+    { title: '先预览并确认目标', text: '浏览器不能根据粘贴的绝对路径访问磁盘。选择文件类型和冲突规则，确认逐项预览后才执行；规则模板不保存授权句柄。' },
+    { title: '网页跨目录只复制，不删除', text: '跨卷和重叠目录无法可靠验证安全性，因此新移动页签仅复制并逐字节校验，不会删除源文件或清理源目录。请人工核对后自行处理原件；旧版原目录整理有独立恢复记录。' }
   ];
   return <section className="card help-card"><div className="guide-tabs" role="tablist" aria-label="使用指南分类"><button role="tab" aria-selected={tab === 'extract'} className={tab === 'extract' ? 'selected' : ''} onClick={() => setTab('extract')}>解压指南</button><button role="tab" aria-selected={tab === 'compress'} className={tab === 'compress' ? 'selected' : ''} onClick={() => setTab('compress')}>多层压缩</button><button role="tab" aria-selected={tab === 'organize'} className={tab === 'organize' ? 'selected' : ''} onClick={() => setTab('organize')}>整理指南</button></div><div role="tabpanel" aria-label={tab === 'extract' ? '解压指南' : tab === 'compress' ? '多层压缩指南' : '整理指南'}>{(tab === 'extract' ? extract : tab === 'compress' ? compress : organize).map((item, i) => <div className="help-step" key={item.title}><span className="step">0{i + 1}</span><div><h2>{item.title}</h2><p>{item.text}</p></div></div>)}</div><div className="info-strip"><CircleHelp size={18} /><span>{tab === 'extract' ? '支持 ZIP / 7z / RAR；分卷请提供完整卷组和清单；多层密码按外到内逐行填写，留空行代表该层无密码。' : tab === 'compress' ? '先规划虚拟树再开始；输出仅默认保留最外层。分卷数及字节数以完成后的实际结果为准。' : '整理前请确认文件来源及预览，避免覆盖或误删重要内容。'}</span></div></section>;
 }

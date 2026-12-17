@@ -1,4 +1,4 @@
-# Manually install an extracted QuickExtract-0.7.0.zip; no elevation, DACL changes or process termination.
+# Manually install an extracted QuickExtract-0.7.1.zip; no elevation, DACL changes or process termination.
 # -ProjectRuntime explicitly upgrades an already managed project root and labels only verified release files.
 [CmdletBinding()]
 param(
@@ -8,7 +8,7 @@ param(
     [switch]$ProjectRuntime
 )
 $ErrorActionPreference = 'Stop'
-$version = '0.7.0'
+$version = '0.7.1'
 # Without an explicit target, install separately under the current ordinary user's profile.
 $perUserDefault = -not $PSBoundParameters.ContainsKey('InstallDirectory')
 if ($perUserDefault) {
@@ -152,7 +152,7 @@ function Read-Manifest([string]$directory) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing portable-manifest.json: $directory" }
     if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked manifest: $file" }
     $manifest = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
-    if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cnotmatch '^(?:0\.6\.[123]|0\.7\.0)$') { throw "Unsupported QuickExtract manifest: $file" }
+    if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cnotmatch '^(?:0\.6\.[123]|0\.7\.[01])$') { throw "Unsupported QuickExtract manifest: $file" }
     $pattern = if ($manifest.version -cne '0.6.1') { $newPattern } else { $oldPattern }
     $required = if ($manifest.version -cne '0.6.1') {
         @('QuickExtract.exe','QuickExtract-Web.exe','LICENSE-NOTICE.md','使用说明.txt','runtime/desktop/quickextract-worker.exe','runtime/desktop/7zip/7z.exe','runtime/desktop/7zip/7z.dll','runtime/desktop/7zip/License.txt','runtime/desktop/7zip/readme.txt','runtime/web/quickextract-api.exe','runtime/web/quickextract-worker.exe','runtime/web/7zip/7z.exe','runtime/web/7zip/7z.dll','runtime/web/7zip/License.txt','runtime/web/7zip/readme.txt','runtime/web/web/index.html')
