@@ -45,6 +45,8 @@ struct Task {
     report: Option<Value>,
     #[serde(skip)]
     directory: PathBuf,
+    #[serde(skip)]
+    compressed: bool,
 }
 struct Running {
     cancel: oneshot::Sender<()>,
@@ -63,6 +65,10 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 struct Config {
     password: Option<String>,
+    #[serde(default)]
+    layer_passwords: Vec<String>,
+    #[serde(default)]
+    compress: Option<Value>,
     #[serde(default)]
     overwrite: bool,
     #[serde(default)]
@@ -274,8 +280,61 @@ fn valid_rel(s: &str) -> bool {
         && !s.contains('\\')
         && !s.contains(':')
         && !s.contains('\0')
+        && s.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.ends_with(['.', ' ']) && !part.chars().any(char::is_control)
+            && !["CON", "PRN", "AUX", "NUL", "CLOCK$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"].contains(&part.split('.').next().unwrap_or("").to_ascii_uppercase().as_str()))
         && p.components().all(|c| matches!(c, Component::Normal(_)))
 }
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))] { metadata.file_type().is_symlink() }
+}
+fn prepare_compression(config: &Value, uploaded: &[String], input: &FsPath) -> Result<Value, &'static str> {
+    let mut config = config.clone();
+    let sources = config.get_mut("sources").and_then(Value::as_array_mut).ok_or("invalid compression sources")?;
+    if sources.is_empty() || sources.len() > MAX_FILES { return Err("invalid compression sources"); }
+    let mut ids = HashSet::new();
+    for source in sources {
+        let obj = source.as_object_mut().ok_or("invalid compression source")?;
+        let id = obj.get("id").and_then(Value::as_str).ok_or("invalid compression source")?;
+        if id.is_empty() || !ids.insert(id.to_owned()) { return Err("duplicate compression source"); }
+        let rel = obj.get("path").and_then(Value::as_str).ok_or("invalid compression source path")?;
+        if !valid_rel(rel) || !uploaded.iter().any(|file| file == rel || file.starts_with(&format!("{rel}/"))) {
+            return Err("compression source is outside upload tree");
+        }
+        let path = input.join(rel);
+        // The upload workspace is private; still inspect every existing component for links.
+        for component in path.ancestors().take_while(|part| part.starts_with(input)) {
+            let metadata = std::fs::symlink_metadata(component).map_err(|_| "invalid compression source path")?;
+            if is_link(&metadata) { return Err("compression source contains link"); }
+        }
+        obj.insert("path".into(), json!(path));
+    }
+    Ok(config)
+}
+
+fn compression_files(out: &FsPath, paths: &Value) -> Result<Vec<ListedFile>, &'static str> {
+    let paths = paths.as_array().ok_or("invalid compression outputs")?;
+    if paths.len() > 100_000 { return Err("too many compression outputs"); }
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for value in paths {
+        let rel = value.as_str().ok_or("invalid compression output")?;
+        if !valid_rel(rel) || !seen.insert(rel.to_owned()) { return Err("invalid compression output"); }
+        let path = out.join(rel);
+        for component in path.ancestors().take_while(|part| part.starts_with(out)) {
+            let metadata = std::fs::symlink_metadata(component).map_err(|_| "invalid compression output")?;
+            if is_link(&metadata) { return Err("result contains links"); }
+        }
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| "invalid compression output")?;
+        if !metadata.is_file() { return Err("invalid compression output"); }
+        files.push(ListedFile { index:files.len(), path:rel.to_owned(), size:metadata.len() });
+    }
+    Ok(files)
+}
+
 async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     let permit = match a.slots.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -315,6 +374,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     }
     let (mut config, mut paths): (Option<Config>, Option<Vec<String>>) = (None, None);
     let (mut files, mut bytes) = (0usize, 0usize);
+    let mut uploaded = Vec::new();
     loop {
         let mut field = match mp.next_field().await {
             Ok(Some(field)) => field,
@@ -349,6 +409,11 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 let _ = fs::remove_dir_all(&dir).await;
                 return bad(StatusCode::BAD_REQUEST, "unsafe relative path");
             }
+            if uploaded.iter().any(|old: &String| old == &rel || old.starts_with(&format!("{rel}/")) || rel.starts_with(&format!("{old}/"))) {
+                let _ = fs::remove_dir_all(&dir).await;
+                return bad(StatusCode::BAD_REQUEST, "conflicting upload paths");
+            }
+            uploaded.push(rel.clone());
             let dest = input.join(&rel);
             if let Some(parent) = dest.parent() {
                 if fs::create_dir_all(parent).await.is_err() {
@@ -402,12 +467,29 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     };
     if files == 0
         || p.len() != files
-        || (c.organize.is_none() && (c.limits.max_bytes == 0 || c.limits.max_entries == 0))
+        || (c.organize.is_none() && c.compress.is_none() && (c.limits.max_bytes == 0 || c.limits.max_entries == 0))
         || c.limits.max_depth > 64
     {
         let _ = fs::remove_dir_all(&dir).await;
         return bad(StatusCode::BAD_REQUEST, "invalid paths/files/limits");
     };
+    if p != uploaded {
+        let _ = fs::remove_dir_all(&dir).await;
+        return bad(StatusCode::BAD_REQUEST, "paths do not match uploaded files");
+    }
+    if c.compress.is_some() && c.organize.is_some() {
+        let _ = fs::remove_dir_all(&dir).await;
+        return bad(StatusCode::BAD_REQUEST, "incompatible task modes");
+    }
+    let compression = if let Some(raw) = c.compress.as_ref() {
+        match prepare_compression(raw, &uploaded, &input) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                let _ = fs::remove_dir_all(&dir).await;
+                return bad(StatusCode::BAD_REQUEST, message);
+            }
+        }
+    } else { None };
     if let Some(organize) = c.organize {
         a.tasks.lock().unwrap().insert(
             id.clone(),
@@ -418,6 +500,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 error_code: None,
                 report: None,
                 directory: dir.clone(),
+                compressed: false,
             },
         );
         let state = a.clone();
@@ -476,7 +559,16 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         )
             .into_response();
     }
-    let msg = json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"});
+    let is_compression = compression.is_some();
+    if is_compression && fs::create_dir(&output).await.is_err() {
+        let _ = fs::remove_dir_all(&dir).await;
+        return bad(StatusCode::INTERNAL_SERVER_ERROR, "cannot prepare compression output");
+    }
+    let msg = if let Some(compress) = compression {
+        json!({"op":"compress","id":id,"compress":compress,"output":output})
+    } else {
+        json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"layer_passwords":c.layer_passwords,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"})
+    };
     let mut child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -512,6 +604,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 error_code: None,
                 report: None,
                 directory: dir.clone(),
+                compressed: is_compression,
             },
         );
     }
@@ -546,8 +639,26 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         .cloned()
                         .unwrap_or_else(|| worker.clone());
                     // Reconstruct a strict allowlist: never forward raw engine strings or absolute paths.
-                    worker_report = sanitize_report(&worker_report);
-                    let failed = worker.get("ok").and_then(Value::as_bool) == Some(false);
+                    worker_report = if is_compression {
+                        let checked = compression_files(&task_dir.join("o"), &worker_report["outputs"]);
+                        match checked {
+                            Ok(files) if worker["ok"] == true => json!({
+                                "outcome":"completed","message":"压缩完成","outputs":files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+                                "files_written":files.len(),"failures":0,"result_root":"."
+                            }),
+                            _ => {
+                                let error_code = match worker["error_code"].as_str() {
+                                    Some("OUTPUT_CONFLICT") => "OUTPUT_CONFLICT",
+                                    Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
+                                    Some("ARCHIVE_CORRUPTED") => "ARCHIVE_CORRUPTED",
+                                    Some("ACCESS_DENIED") => "ACCESS_DENIED",
+                                    _ => "COMPRESSION_FAILED",
+                                };
+                                json!({"outcome":"failed","message":"压缩失败，请检查文件和选项","outputs":[],"failures":1,"result_root":".","error_code":error_code})
+                            },
+                        }
+                    } else { sanitize_report(&worker_report) };
+                    let failed = worker.get("ok").and_then(Value::as_bool) == Some(false) || (is_compression && worker_report["outcome"] == "failed");
                     error_code = worker_report
                         .get("error_code")
                         .and_then(Value::as_str)
@@ -563,7 +674,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                             .get("outputs")
                             .and_then(Value::as_array)
                             .map_or(0, Vec::len);
-                        if outputs == 0 {
+                        if is_compression || outputs == 0 {
                             status = Status::Succeeded;
                             report = Some(worker_report);
                         } else {
@@ -611,7 +722,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         let task_dir = task_dir;
         if matches!(status, Status::Succeeded) {
             let _ = fs::remove_dir_all(task_dir.join("i")).await;
-            let _ = fs::remove_dir_all(task_dir.join("o")).await;
+            if !is_compression { let _ = fs::remove_dir_all(task_dir.join("o")).await; }
             let _ = fs::remove_dir_all(task_dir.join("t")).await;
             let _ = fs::remove_dir_all(task_dir.join("organized")).await;
         } else {
@@ -831,6 +942,13 @@ async fn result_files(State(a): State<App>, Path(id): Path<String>) -> Response 
     if !matches!(task.status, Status::Succeeded) {
         return bad(StatusCode::CONFLICT, "task result is not ready");
     }
+    if task.compressed {
+        let out = task.directory.join("o");
+        return match task.report.as_ref().map(|report| compression_files(&out, &report["outputs"])) {
+            Some(Ok(files)) => Json(json!({"files":files})).into_response(),
+            _ => bad(StatusCode::NOT_FOUND, "result files unavailable"),
+        };
+    }
     let zip = task.directory.join("result.zip");
     match tokio::task::spawn_blocking(move || zip_entries(&zip)).await {
         Ok(Ok(entries)) => {
@@ -847,6 +965,26 @@ async fn result_file(State(a): State<App>, Path((id, index)): Path<(String, usiz
     };
     if !matches!(task.status, Status::Succeeded) {
         return bad(StatusCode::CONFLICT, "task result is not ready");
+    }
+    if task.compressed {
+        let out = task.directory.join("o");
+        let files = match task.report.as_ref().map(|report| compression_files(&out, &report["outputs"])) {
+            Some(Ok(files)) => files,
+            _ => return bad(StatusCode::NOT_FOUND, "result files unavailable"),
+        };
+        let Some(entry) = files.into_iter().nth(index) else {
+            return bad(StatusCode::NOT_FOUND, "file index not found");
+        };
+        let file = match fs::File::open(out.join(&entry.path)).await {
+            Ok(file) => file,
+            Err(_) => return bad(StatusCode::NOT_FOUND, "result file unavailable"),
+        };
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, entry.size.to_string())
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"result-file\"")
+            .body(Body::from_stream(tokio_util::io::ReaderStream::new(file.take(entry.size))))
+            .unwrap_or_else(|_| bad(StatusCode::INTERNAL_SERVER_ERROR, "response error"));
     }
     let zip = task.directory.join("result.zip");
     let lookup = zip.clone();
@@ -886,6 +1024,9 @@ async fn result(State(a): State<App>, Path(id): Path<String>) -> Response {
     };
     if !matches!(task.status, Status::Succeeded) {
         return bad(StatusCode::CONFLICT, "task result is not ready");
+    }
+    if task.compressed {
+        return bad(StatusCode::CONFLICT, "请使用文件列表逐个下载压缩结果");
     }
     if !task.directory.join("result.zip").is_file() {
         return bad(StatusCode::CONFLICT, "没有可下载的文件");
@@ -990,6 +1131,32 @@ fn open_in_browser(_target: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compression_sources_must_belong_to_current_upload() {
+        let dir = std::env::temp_dir().join(format!("qe-api-source-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("album")).unwrap();
+        std::fs::write(dir.join("album/photo.jpg"), b"uploaded").unwrap();
+        let uploaded = vec!["album/photo.jpg".to_owned()];
+        let valid = prepare_compression(&json!({"sources":[{"id":"s1","path":"album"}],"projects":[]}), &uploaded, &dir).unwrap();
+        assert_eq!(valid["sources"][0]["path"], json!(dir.join("album")));
+        for path in ["../private", "/absolute", "C:/private", "absent", "album/other.jpg", "album\\photo.jpg"] {
+            assert!(prepare_compression(&json!({"sources":[{"id":"s1","path":path}],"projects":[]}), &uploaded, &dir).is_err(), "accepted {path}");
+        }
+        assert!(prepare_compression(&json!({"sources":[{"id":"s1","path":"album"},{"id":"s1","path":"album"}]}), &uploaded, &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn compression_outputs_only_list_valid_files_in_output_root() {
+        let dir = std::env::temp_dir().join(format!("qe-api-output-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("archive.001"), b"volume").unwrap();
+        assert_eq!(compression_files(&dir, &json!(["archive.001"])).unwrap()[0].size, 6);
+        assert!(compression_files(&dir, &json!(["../private"])).is_err());
+        assert!(compression_files(&dir, &json!(["archive.001", "archive.001"])).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn report_allowlist_strips_server_paths_secrets_and_invalid_issue_sources() {
         let raw = json!({"entries":1,"outputs":["C:/private/output.txt"],"result_root":"C:/private", "engine":"secret", "password":"secret-password", "outcome":"partial", "failures":2,

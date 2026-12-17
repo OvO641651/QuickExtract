@@ -1,12 +1,15 @@
 [package]
 name = "quickextract-core"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2021"
 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sevenz-rust2 = "0.28.0"
+sha2 = "0.11"
+getrandom = "0.4"
 zip.workspace = true
 walkdir.workspace = true
 tempfile.workspace = true

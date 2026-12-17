@@ -158,6 +158,9 @@ fn worker_temp_dir_for_project(
     }
 }
 fn worker_temp_dir(config: &Value) -> Result<Option<String>, String> {
+    if config["temp_mode"] == "output" {
+        return Ok(None);
+    }
     worker_temp_dir_for_project(config, &project_directory()?)
 }
 
@@ -243,33 +246,28 @@ async fn probe_output(payload: Value) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn start_task(
-    config: Value,
-    tasks: State<'_, Tasks>,
-    activity: State<'_, Arc<Activity>>,
-) -> Result<Value, String> {
-    let input = config["input_dir"]
-        .as_str()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("请选择输入目录")?;
+fn task_request(config: &Value, id: &str) -> Result<Value, String> {
     let output = config["output_dir"]
         .as_str()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("请选择输出目录")?;
-    let temp_dir = worker_temp_dir(&config)?;
-    activity.reserve()?;
-    let mut reservation = Some(ActivityGuard(activity.inner().clone()));
-    let mut tasks = tasks.lock().unwrap();
-    let id = format!(
-        "{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let request = json!({
+        .filter(|path| !path.trim().is_empty() && Path::new(path).is_absolute())
+        .ok_or("请选择有效的绝对输出目录")?;
+    if let Some(compress) = config.get("compress") {
+        let sources = compress["sources"].as_array().ok_or("压缩源无效")?;
+        if sources.is_empty() || sources.iter().any(|source| {
+            source["path"].as_str().is_none_or(|path| !Path::new(path).is_absolute())
+        }) {
+            return Err("请选择有效的绝对压缩源路径".into());
+        }
+        return Ok(json!({"op":"compress","id":id,"compress":compress,"output":output}));
+    }
+    let input = config["input_dir"]
+        .as_str()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or("请选择输入目录")?;
+    let temp_dir = worker_temp_dir(config)?;
+    Ok(json!({
         "id":id,"input":input,"output":output,"password":config["password"],
+        "layer_passwords":config["layer_passwords"],
         "temp_dir":temp_dir,
         "overwrite":config["overwrite"].as_bool().unwrap_or(false),
         "compact_dirs":config["compact_dirs"].as_bool().unwrap_or(false),
@@ -285,7 +283,27 @@ fn start_task(
             "max_entries":config["limits"]["max_entries"].as_u64().unwrap_or(20_000),
             "max_depth":config["limits"]["max_depth"].as_u64().unwrap_or(12)
         }
-    });
+    }))
+}
+
+#[tauri::command]
+fn start_task(
+    config: Value,
+    tasks: State<'_, Tasks>,
+    activity: State<'_, Arc<Activity>>,
+) -> Result<Value, String> {
+    let compressing = config.get("compress").is_some();
+    activity.reserve()?;
+    let mut reservation = Some(ActivityGuard(activity.inner().clone()));
+    let mut tasks = tasks.lock().unwrap();
+    let id = format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let request = task_request(&config, &id)?;
     let worker = worker_path()?;
     let scratch = project_directory()?.join(".work").join("t").join(&id);
     fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
@@ -314,7 +332,7 @@ fn start_task(
     }
     drop(stdin);
     let stdout = process.stdout.take().unwrap();
-    let snapshot = json!({"id":id,"status":"running","message":"正在扫描和解压归档"});
+    let snapshot = json!({"id":id,"status":"running","message":if compressing {"正在压缩归档"} else {"正在扫描和解压归档"}});
     let task = Task {
         snapshot: Arc::new(Mutex::new(snapshot.clone())),
         process: Arc::new(Mutex::new(process)),
@@ -371,9 +389,9 @@ fn start_task(
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
                     if success {
-                        "解压完成".into()
+                        if compressing {"压缩完成"} else {"解压完成"}.into()
                     } else {
-                        "解压存在失败".into()
+                        if compressing {"压缩存在失败"} else {"解压存在失败"}.into()
                     }
                 });
             let failures = report["failures"].as_u64().unwrap_or(0);
@@ -673,6 +691,18 @@ mod tests {
         )
         .is_err());
         assert!(worker_temp_dir_for_project(&json!({"temp_mode":"not-a-mode"}), project).is_err());
+    }
+    #[test]
+    fn compression_task_requires_absolute_paths_and_extract_password_layers_pass_through() {
+        let config = json!({"output_dir":r"C:\output", "compress":{"sources":[{"id":"source","path":r"C:\photos"}],"projects":[]}});
+        let request = task_request(&config, "test").unwrap();
+        assert_eq!(request["op"], "compress");
+        assert_eq!(request["id"], "test");
+        assert_eq!(request["compress"], config["compress"]);
+        assert!(task_request(&json!({"output_dir":"relative","compress":config["compress"]}), "id").is_err());
+        assert!(task_request(&json!({"output_dir":r"C:\output","compress":{"sources":[{"id":"a","path":"relative"}]}}), "id").is_err());
+        let extraction = task_request(&json!({"input_dir":"input","output_dir":r"C:\output","temp_mode":"output","layer_passwords":["outer","inner"]}), "extract").unwrap();
+        assert_eq!(extraction["layer_passwords"], json!(["outer", "inner"]));
     }
     #[test]
     fn extraction_and_organization_share_reservation() {

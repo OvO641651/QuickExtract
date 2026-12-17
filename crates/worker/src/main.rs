@@ -5,6 +5,12 @@ use std::path::PathBuf;
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Envelope {
+    Compress {
+        op: CompressOp,
+        id: String,
+        compress: serde_json::Value,
+        output: PathBuf,
+    },
     Probe {
         op: ProbeOp,
         id: String,
@@ -22,6 +28,11 @@ enum Envelope {
 enum ProbeOp {
     ProbeOutput,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompressOp {
+    Compress,
+}
 #[derive(Serialize)]
 struct Response {
     id: String,
@@ -29,11 +40,84 @@ struct Response {
     #[serde(flatten)]
     report: Option<quickextract_core::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(flatten)]
+    compress_result: Option<CompressResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     available_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     steps: Option<Vec<ProbeStep>>,
+}
+#[derive(Serialize)]
+struct CompressResult {
+    outcome: &'static str,
+    outputs: Vec<String>,
+    files_written: usize,
+    result_root: &'static str,
+    failures: u64,
+    message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'static str>,
+}
+fn compression_error_code(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        let message = cause.to_string();
+        for code in ["OUTPUT_CONFLICT", "RESOURCE_LIMIT", "ARCHIVE_CORRUPTED"] {
+            if message.starts_with(code) { return code; }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return match io.kind() {
+                std::io::ErrorKind::PermissionDenied => "ACCESS_DENIED",
+                std::io::ErrorKind::AlreadyExists => "OUTPUT_CONFLICT",
+                _ => "COMPRESSION_FAILED",
+            };
+        }
+    }
+    "COMPRESSION_FAILED"
+}
+fn compression_response(id: String, config: &serde_json::Value, output: &std::path::Path) -> Response {
+    match quickextract_core::compress::run(config, output) {
+        Ok(files) => {
+            let root = std::fs::canonicalize(output).ok();
+            let outputs: Vec<_> = files.iter().filter_map(|path| {
+                let canonical = std::fs::canonicalize(path).ok()?;
+                let relative = canonical.strip_prefix(root.as_ref()?).ok()?;
+                let metadata = std::fs::symlink_metadata(path).ok()?;
+                if !metadata.is_file() || metadata.file_type().is_symlink() { return None; }
+                let rel = relative.to_string_lossy().replace('\\', "/");
+                if rel.is_empty() || rel.contains(':') || rel.chars().any(char::is_control)
+                    || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                    None
+                } else { Some(rel) }
+            }).collect();
+            // Never disclose absolute output paths even when the compression engine returns one.
+            let valid = outputs.len() == files.len();
+            Response {
+                id, ok: valid, report: None,
+                compress_result: Some(CompressResult {
+                    outcome: if valid {"completed"} else {"failed"},
+                    files_written: if valid {outputs.len()} else {0},
+                    outputs: if valid {outputs} else {Vec::new()},
+                    result_root: ".", failures: if valid {0} else {1},
+                    message: if valid {"压缩完成"} else {"压缩输出无效"},
+                    error_code: if valid {None} else {Some("INVALID_OUTPUT")},
+                }),
+                error: if valid {None} else {Some("压缩输出无效".into())},
+                available_bytes: None, steps: None,
+            }
+        }
+        Err(error) => Response {
+            id, ok: false, report: None,
+            compress_result: Some(CompressResult {
+                outcome: "failed", outputs: Vec::new(), files_written: 0,
+                result_root: ".", failures: 1, message: "压缩失败，请检查文件和选项",
+                error_code: Some(compression_error_code(&error)),
+            }),
+            error: Some("压缩失败，请检查文件和选项".into()),
+            available_bytes: None, steps: None,
+        },
+    }
 }
 
 #[cfg(windows)]
@@ -214,6 +298,27 @@ fn normalize_worker_report(mut report: Report) -> Report {
 mod tests {
     use super::*;
     #[test]
+    fn compression_response_lists_created_files_under_canonical_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, b"sample").unwrap();
+        let output = dir.path().join("out");
+        std::fs::create_dir(&output).unwrap();
+        let config = serde_json::json!({"sources":[{"id":"src","path":source}],"projects":[{"name":"a","layers":[{"name":"result.zip","format":"zip","compression":"store","entries":[{"sourceId":"src","target":"sample.txt"}]}]}]});
+        let response = compression_response("test".into(), &config, &output);
+        assert!(response.ok, "{}", response.error.as_deref().unwrap_or(""));
+        let result = serde_json::to_value(&response).unwrap();
+        assert_eq!(result["outputs"], serde_json::json!(["result.zip"]));
+        assert_eq!(result["files_written"], 1);
+        assert!(!result.to_string().contains(&dir.path().to_string_lossy().to_string()));
+    }
+    #[test]
+    fn compression_protocol_is_distinct_from_extract_and_probe() {
+        let value = r#"{"op":"compress","id":"c","compress":{"sources":[],"projects":[]},"output":"C:/out"}"#;
+        assert!(matches!(serde_json::from_str::<Envelope>(value), Ok(Envelope::Compress { id, .. }) if id == "c"));
+        assert!(serde_json::from_str::<Envelope>(r#"{"op":"unknown","id":"c","compress":{},"output":"C:/out"}"#).is_err());
+    }
+    #[test]
     fn fallback_error_is_structured_and_never_echoes_paths_or_secrets() {
         let request: Request = serde_json::from_value(serde_json::json!({
             "input":"C:/private/archive.zip","output":"C:/private/out","password":"dont-print-me"
@@ -246,6 +351,9 @@ fn main() {
             continue;
         }
         let response = match serde_json::from_str::<Envelope>(&line) {
+            Ok(Envelope::Compress { op: CompressOp::Compress, id, compress, output }) => {
+                compression_response(id, &compress, &output)
+            }
             Ok(Envelope::Probe {
                 op: ProbeOp::ProbeOutput,
                 id,
@@ -272,6 +380,7 @@ fn main() {
                     id,
                     ok: diagnostic.ok,
                     report: None,
+                    compress_result: None,
                     error: diagnostic.error,
                     available_bytes: diagnostic.available_bytes,
                     steps: Some(diagnostic.steps),
@@ -289,6 +398,7 @@ fn main() {
                             None
                         },
                         report: Some(report),
+                        compress_result: None,
                         available_bytes: None,
                         steps: None,
                     }
@@ -300,6 +410,7 @@ fn main() {
                         ok: false,
                         error: Some(report.message.clone()),
                         report: Some(report),
+                        compress_result: None,
                         available_bytes: None,
                         steps: None,
                     }
@@ -309,6 +420,7 @@ fn main() {
                 id: String::new(),
                 ok: false,
                 report: None,
+                compress_result: None,
                 error: Some("请求无效".into()),
                 available_bytes: None,
                 steps: None,

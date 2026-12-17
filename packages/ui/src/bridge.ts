@@ -2,8 +2,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 
 export type Mode = 'desktop' | 'web';
+export interface CompressEntry { sourceId?: string; previousLayer?: boolean; target: string }
+export interface CompressLayer { name: string; format: 'zip' | '7z'; compression: 'smart' | 'store' | 'fast' | 'normal' | 'high' | 'max'; password?: string; encryptHeader?: boolean; entries: CompressEntry[] }
+export interface CompressSource { id: string; path: string }
+export interface CompressProject { name: string; layers: CompressLayer[] }
+export interface CompressConfig { sources: CompressSource[]; projects: CompressProject[]; retainIntermediates: boolean; partBytes: number }
 export interface TaskConfig {
   input_dir: string; output_dir: string; password: string;
+  layer_passwords?: string[]; compress?: CompressConfig;
   overwrite: boolean; delete_source: boolean; media_only: boolean; engine: string;
   media: 'all' | 'image' | 'video'; max_depth: number; max_files: number; max_bytes: number;
   nested_min_bytes: number; compact_dirs: boolean;
@@ -45,6 +51,10 @@ export function createBridge(mode: Mode) {
   return {
     async pickDirectory() {
       return open({ directory: true, multiple: false, title: '选择文件夹' });
+    },
+    async pickFiles() {
+      const selected = await open({ directory: false, multiple: true, title: '选择素材文件' });
+      return typeof selected === 'string' ? [selected] : selected || [];
     },
     async start(config: TaskConfig, files: File[]): Promise<TaskSnapshot> {
       let result: TaskSnapshot | string | { task_id: string };

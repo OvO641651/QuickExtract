@@ -1,4 +1,8 @@
 pub mod organize;
+pub mod codec;
+pub mod compress;
+pub mod split;
+mod native_extract;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -182,6 +186,10 @@ pub struct Request {
     pub input: PathBuf,
     pub output: PathBuf,
     pub password: Option<String>,
+    /// Per-archive passwords ordered from outermost (depth zero) to innermost.
+    /// Missing positions fall back to the legacy password; an empty entry means no password.
+    #[serde(default)]
+    pub layer_passwords: Vec<String>,
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]
@@ -347,14 +355,19 @@ fn detect_archive(path: &Path) -> Result<Option<ArchiveKind>> {
     file.take(65536 + 32)
         .read_to_end(&mut head)
         .with_context(|| format!("read archive candidate {}", path.display()))?;
-    if let Some((kind, _)) = prefix_archive_kind(&head) {
+    // A genuine archive at offset zero wins over signatures inside its payload.
+    // In particular, stored ZIP members can contain an intact encrypted 7z
+    // header within the first 64 KiB; selecting that inner signature skips a
+    // password slot and misreports the later layer as a password failure.
+    if let Some((kind, 0)) = prefix_archive_kind(&head) {
         return Ok(Some(kind));
     }
-    // A ZIP may be self-extracting: validate its central directory, including
-    // any offset-prefixed ZIP, rather than trusting a stray PK byte sequence.
-    Ok(ZipArchive::new(File::open(path)?)
-        .ok()
-        .map(|_| ArchiveKind::Zip))
+    // Validate the ZIP central directory before accepting a prefixed 7z/RAR
+    // signature. This also retains support for genuine self-extracting ZIPs.
+    if ZipArchive::new(File::open(path)?).is_ok() {
+        return Ok(Some(ArchiveKind::Zip));
+    }
+    Ok(prefix_archive_kind(&head).map(|(kind, _)| kind))
 }
 
 fn output_io_error(action: &str, path: &Path, error: std::io::Error) -> anyhow::Error {
@@ -1168,16 +1181,9 @@ fn process_extracted_file(
                 out.display()
             ));
         }
-        extract_archive(staged, out, req, depth + 1, report, protected).map_err(|error| {
-            if matches!(
-                error_code(&error),
-                "PASSWORD_REQUIRED" | "WRONG_PASSWORD" | "DECRYPTION_FAILED"
-            ) {
-                anyhow::Error::new(ExtractError("NESTED_PASSWORD_ERROR"))
-            } else {
-                error
-            }
-        })?;
+        // Keep the original error: a nested password failure must identify
+        // WRONG_PASSWORD/PASSWORD_REQUIRED rather than hide the actual cause.
+        extract_archive(staged, out, req, depth + 1, report, protected)?;
     } else {
         if !req.keep_other && !media_ok(staged, &req.media)? {
             report.filtered += 1;
@@ -1196,6 +1202,14 @@ fn process_extracted_file(
         report.outputs.push(public_path(out));
     }
     Ok(())
+}
+
+fn password_at_depth(req: &Request, depth: u32) -> Option<&str> {
+    req.layer_passwords
+        .get(depth as usize)
+        .map(String::as_str)
+        .or(req.password.as_deref())
+        .filter(|secret| !secret.is_empty())
 }
 
 fn extract_zip_archive(
@@ -1219,7 +1233,7 @@ fn extract_zip_archive(
             if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
                 return Err(ExtractError("RESOURCE_LIMIT").into());
             }
-            let password = req.password.as_deref().filter(|value| !value.is_empty());
+            let password = password_at_depth(req, depth);
             let mut entry = match password {
                 Some(password) => archive
                     .by_index_decrypt(index, password.as_bytes())
@@ -1236,7 +1250,10 @@ fn extract_zip_archive(
             let encrypted = entry.encrypted();
             let staged = stage.path().join(format!("{index}.part"));
             let mut writer = File::create(&staged)?;
-            let mut buffer = [0u8; 65536];
+            // Each nested ZIP frame remains live while its child is unpacked.
+            // A stack-allocated 64 KiB buffer at every layer overflows worker
+            // threads well before the configured 20-level depth limit.
+            let mut buffer = vec![0u8; 65536];
             loop {
                 let read = entry.read(&mut buffer).map_err(|error| -> anyhow::Error {
                     if encrypted
@@ -1273,7 +1290,8 @@ fn extract_zip_archive(
         }
         Ok(())
     })();
-    // Previously validated entries remain usable even if a later ZIP entry fails.
+    // Preserve ordinary extraction's existing partial-file behavior. Split groups
+    // run in a private staging tree and are published only after all entries pass.
     deliver_staged_files(&staged_files, dest, req, depth, report, protected)?;
     extraction
 }
@@ -1308,6 +1326,38 @@ fn extract_7zip_archive(
         return Err(ExtractError("RESOURCE_LIMIT").into());
     }
     checked_directory(dest)?;
+    let password = password_at_depth(req, depth);
+    // In-process 7z is mandatory for protected input: 7z.exe -pPASSWORD leaks
+    // secrets through process listings and command-line telemetry.
+    let native_7z = prefix_archive_kind(&{
+        let mut header = vec![0u8; 65536 + 32];
+        let read = File::open(src)?.read(&mut header)?;
+        header.truncate(read);
+        header
+    }).is_some_and(|(kind, _)| kind == ArchiveKind::SevenZip);
+    if native_7z && password.is_some() {
+        let stage = staging_dir(req, dest, ".quickextract-7z-")?;
+        let stripped = stage.path().join("input.7z");
+        let mut header = vec![0u8; 65536 + 32];
+        let read = File::open(src)?.read(&mut header)?;
+        let prefix = prefix_archive_kind(&header[..read]).map(|(_, offset)| offset).unwrap_or(0);
+        let archive_input = if prefix > 0 {
+            let mut source = File::open(src)?;
+            source.seek(SeekFrom::Start(prefix as u64))?;
+            std::io::copy(&mut source, &mut File::create(&stripped)?)?;
+            stripped.as_path()
+        } else { src };
+        let (files, size, verified) = native_extract::unpack(
+            archive_input, stage.path(), password,
+            req.limits.max_bytes.saturating_sub(report.bytes),
+            req.limits.max_entries.saturating_sub(report.entries),
+        )?;
+        report.archive_count += 1;
+        report.bytes = report.bytes.checked_add(size).ok_or(ExtractError("RESOURCE_LIMIT"))?;
+        report.password_verified |= verified;
+        report.engine = "rust-zip+sevenz-rust2".into();
+        return deliver_staged_files(&files, dest, req, depth, report, protected);
+    }
     let engine = find_7zip().ok_or(ExtractError("ENGINE_MISSING"))?;
     let stage = staging_dir(req, dest, ".quickextract-7z-")?;
     let extraction_root = stage.path().join("extract");
@@ -1317,11 +1367,9 @@ fn extract_7zip_archive(
     let mut output_arg = OsString::from("-o");
     output_arg.push(extraction_root.as_os_str());
     command.arg(output_arg);
-    if let Some(password) = req.password.as_ref().filter(|value| !value.is_empty()) {
-        let mut password_arg = OsString::from("-p");
-        password_arg.push(password);
-        command.arg(password_arg);
-    }
+    // Passwords must never be supplied with 7z.exe's -pPASSWORD argument.
+    // Password-protected RAR uses the engine's interactive stdin prompt;
+    // with no password, a null stdin prevents hanging on an unexpected prompt.
     // 7-Zip accepts some prefixed archives, but a temporary prefix-free copy
     // is reliable for 7z while avoiding any modification of the source.
     let mut header = vec![0u8; 65536 + 32];
@@ -1341,13 +1389,19 @@ fn extract_7zip_archive(
     };
     command.arg(engine_input);
     command
-        .stdin(Stdio::null())
+        .stdin(if password.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_window(&mut command);
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
         .map_err(|error| anyhow::Error::new(error).context("failed to start 7z engine"))?;
+    if let Some(secret) = password {
+        let mut input = child.stdin.take().ok_or_else(|| anyhow!("7z engine stdin unavailable"))?;
+        input.write_all(secret.as_bytes())?;
+        input.write_all(b"\n")?;
+    }
+    let output = child.wait_with_output()?;
     let mut engine_failure = None;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1358,7 +1412,7 @@ fn extract_7zip_archive(
         let detail = combined;
         engine_failure = Some(seven_zip_error(
             &detail,
-            req.password.as_ref().is_some_and(|value| !value.is_empty()),
+            password.is_some(),
         ));
     }
     report.archive_count += 1;
@@ -1401,32 +1455,6 @@ fn extract_7zip_archive(
             .map_err(|_| anyhow!("invalid extracted path"))?;
         let rel = safe_rel(relative)?;
         staged_files.push((staged, rel));
-    }
-    if req.password.as_ref().is_some_and(|value| !value.is_empty()) {
-        // `-p` succeeds on plain archives, too. The 7z listing includes
-        // "Encrypted = +" only when an entry actually requires a password.
-        let mut listing = Command::new(&engine);
-        listing.arg("l").arg("-slt");
-        if let Some(password) = req.password.as_ref().filter(|value| !value.is_empty()) {
-            let mut password_arg = OsString::from("-p");
-            password_arg.push(password);
-            listing.arg(password_arg);
-        }
-        listing.arg(engine_input);
-        listing
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        hide_window(&mut listing);
-        if let Ok(detail) = listing.output() {
-            if detail.status.success()
-                && String::from_utf8_lossy(&detail.stdout)
-                    .lines()
-                    .any(|line| line.trim() == "Encrypted = +")
-            {
-                report.password_verified = true;
-            }
-        }
     }
     deliver_staged_files(&staged_files, dest, req, depth, report, protected)?;
     Ok(())
@@ -1500,7 +1528,7 @@ fn extract_compact_archive(
     report.filtered += staged_report.filtered;
     report.threshold_skipped += staged_report.threshold_skipped;
     report.password_verified |= staged_report.password_verified;
-    if staged_report.engine == "rust-zip+7zip" {
+    if staged_report.engine == "rust-zip+7zip" || staged_report.engine == "rust-zip+sevenz-rust2" {
         report.engine = staged_report.engine;
     }
     extraction
@@ -1522,6 +1550,71 @@ fn extract_archive(
             extract_7zip_archive(src, dest, req, depth, report, protected)
         }
     }
+}
+
+fn extract_split_group(
+    manifest: &Path,
+    dest: &Path,
+    req: &Request,
+    report: &mut Report,
+    protected: &[PathBuf],
+) -> Result<()> {
+    // Restore and fully unpack into a private tree first. In particular, no
+    // earlier ZIP entry is published when a later volume or entry fails.
+    let stage = staging_dir(req, dest.parent().unwrap_or(dest), ".quickextract-split-")?;
+    let restored_dir = stage.path().join("restored");
+    fs::create_dir(&restored_dir)?;
+    let archive = split::restore(manifest, &restored_dir)?;
+    let extracted_dir = stage.path().join("extracted");
+    let mut staged_report = Report {
+        bytes: report.bytes,
+        entries: report.entries,
+        ..Default::default()
+    };
+    extract_archive(&archive, &extracted_dir, req, 0, &mut staged_report, protected)?;
+    let stage_canonical = resolved_path(&extracted_dir)?;
+    let files: Vec<PathBuf> = staged_report.outputs.iter().map(|name| {
+        resolved_path(Path::new(name))?.strip_prefix(&stage_canonical)
+            .map(Path::to_path_buf).map_err(|_| anyhow!("invalid staged result path"))
+    }).collect::<Result<_>>()?;
+    let target_paths = if req.compact_dirs {
+        organize::compact_paths(&files, false)
+    } else {
+        files.clone()
+    };
+    for (rel, output_rel) in files.iter().zip(target_paths.iter()) {
+        let staged = extracted_dir.join(rel);
+        let out = dest.join(output_rel);
+        if out.exists() && !req.overwrite {
+            report.skipped += 1;
+            continue;
+        }
+        commit_file(&staged, &out, req.overwrite, protected)?;
+        report.outputs.push(public_path(&out));
+        report.entries += 1;
+    }
+    report.bytes = staged_report.bytes;
+    report.archive_count += staged_report.archive_count;
+    report.skipped += staged_report.skipped;
+    report.filtered += staged_report.filtered;
+    report.threshold_skipped += staged_report.threshold_skipped;
+    report.password_verified |= staged_report.password_verified;
+    if !staged_report.engine.is_empty() { report.engine = staged_report.engine; }
+    Ok(())
+}
+
+fn bare_numbered_volume(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false; };
+    let Some((stem, suffix)) = name.rsplit_once('.') else { return false; };
+    if !(3..=4).contains(&suffix.len()) || !suffix.bytes().all(|digit| digit.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(number) = suffix.parse::<u32>() else { return false; };
+    // A complete archive may legitimately be named `source.123`. Only a
+    // `.001` or another numbered file with a real `.001` sibling is
+    // identifiable as an unmanifested physical-volume group.
+    (number == 1 || number > 1 && path.with_file_name(format!("{stem}.{:0width$}", 1, width = suffix.len())).exists())
+        && !ZipArchive::new(match File::open(path) { Ok(file) => file, Err(_) => return false }).is_ok()
 }
 
 fn extract_inner(req: &Request) -> Result<Report> {
@@ -1567,6 +1660,7 @@ fn extract_inner(req: &Request) -> Result<Report> {
     };
     let sources: Vec<PathBuf> = if input_is_dir {
         let mut found = Vec::new();
+        let mut seen_manifests = std::collections::HashSet::new();
         for entry in WalkDir::new(&input_canonical)
             .follow_links(false)
             .into_iter()
@@ -1586,7 +1680,16 @@ fn extract_inner(req: &Request) -> Result<Report> {
             if is_link(&metadata) {
                 continue;
             }
-            if metadata.is_file() && detect_archive(path)?.is_some() {
+            if metadata.is_file() {
+                if let Some(manifest) = split::manifest_for(path) {
+                    if seen_manifests.insert(manifest.clone()) {
+                        found.push(manifest);
+                    }
+                    continue;
+                }
+                if bare_numbered_volume(path) || detect_archive(path)?.is_none() {
+                    continue;
+                }
                 if generated.iter().any(|record| {
                     path.strip_prefix(&result_root).ok().is_some_and(|rel| {
                         public_path(rel).replace('\\', "/") == record.path && generated_archive_matches(path, record)
@@ -1599,10 +1702,14 @@ fn extract_inner(req: &Request) -> Result<Report> {
         }
         found
     } else {
-        if detect_archive(&input_canonical)?.is_none() {
-            return Err(anyhow!("input is not a supported archive"));
+        if let Some(manifest) = split::manifest_for(&input_canonical) {
+            vec![manifest]
+        } else {
+            if bare_numbered_volume(&input_canonical) || detect_archive(&input_canonical)?.is_none() {
+                return Err(anyhow!("input is not a supported archive or a complete volume group"));
+            }
+            vec![input_canonical.clone()]
         }
-        vec![input_canonical.clone()]
     };
     let mut report = Report {
         engine: "rust-zip".into(),
@@ -1657,7 +1764,16 @@ fn extract_inner(req: &Request) -> Result<Report> {
             return Ok(report);
         }
     }
-    let protected: Vec<PathBuf> = sources.iter().map(|source| resolved_path(source)).collect::<Result<_>>()?;
+    let mut protected: Vec<PathBuf> = sources.iter().map(|source| resolved_path(source)).collect::<Result<_>>()?;
+    for source in &sources {
+        if split::manifest_for(source).is_some() {
+            // Missing/tampered members fail as an issue for this group, never
+            // fall back to extracting an individual numbered volume.
+            if let Ok(members) = split::source_paths(source) {
+                protected.extend(members);
+            }
+        }
+    }
     let mut sources_to_delete = Vec::new();
     let mut generated_records = generated;
     for src in sources {
@@ -1674,7 +1790,11 @@ fn extract_inner(req: &Request) -> Result<Report> {
             result_root.clone()
         } else {
             let parent = rel.parent().unwrap_or(Path::new(""));
-            let stem = rel.file_stem().ok_or_else(|| anyhow!("invalid source name"))?;
+            let stem = rel.file_name().and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".qesplit.json"))
+                .map(OsString::from)
+                .or_else(|| rel.file_stem().map(|name| name.to_os_string()))
+                .ok_or_else(|| anyhow!("invalid source name"))?;
             branch_destination(&result_root, &parent.join(stem))?
         };
         // A source at a destination path must never turn into an output directory.
@@ -1690,7 +1810,10 @@ fn extract_inner(req: &Request) -> Result<Report> {
         let before_time = before.modified().ok();
         let skipped_before = report.skipped;
         let outputs_before = report.outputs.len();
-        let operation = if req.compact_dirs {
+        let split_group = split::manifest_for(&src).is_some();
+        let operation = if split_group {
+            extract_split_group(&src, &dest, req, &mut report, &protected)
+        } else if req.compact_dirs {
             extract_compact_archive(&src, &dest, req, &mut report, &protected)
         } else {
             extract_archive(&src, &dest, req, 0, &mut report, &protected)
@@ -1741,6 +1864,7 @@ fn extract_inner(req: &Request) -> Result<Report> {
             .map(|metadata| metadata.len() == before_len && metadata.modified().ok() == before_time)
             .unwrap_or(false);
         if req.delete_source
+            && !split_group
             && report.skipped == skipped_before
             && report.outputs.len() > outputs_before
             && unchanged
@@ -1800,7 +1924,28 @@ fn extract_inner(req: &Request) -> Result<Report> {
 /// Always return a safe, structured failure for extraction requests, including
 /// errors before source discovery. Never expose input paths or raw engine diagnostics.
 pub fn extract(req: &Request) -> Result<Report> {
-    match extract_inner(req) {
+    // The ZIP reader holds decompression frames across nested archives. Run
+    // deep requests on a bounded, explicitly sized worker stack rather than
+    // relying on the caller's often-1-MiB thread stack. This bound allows the
+    // documented 20 layers without permitting unbounded stack allocation.
+    let result = if req.limits.max_depth >= 12 {
+        if req.limits.max_depth > 128 {
+            Err(ExtractError("RESOURCE_LIMIT").into())
+        } else {
+            let owned = req.clone();
+            match std::thread::Builder::new()
+                .name("quickextract-deep-unpack".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || extract_inner(&owned))
+            {
+                Ok(worker) => worker.join().map_err(|_| anyhow!("deep unpack worker panicked"))?,
+                Err(error) => Err(error.into()),
+            }
+        }
+    } else {
+        extract_inner(req)
+    };
+    match result {
         Ok(report) => Ok(report),
         Err(error) => {
             let code = error_code(&error);
@@ -1832,12 +1977,14 @@ pub fn extract(req: &Request) -> Result<Report> {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+    use zip::unstable::write::FileOptionsExt;
 
     fn request(input: &Path, output: &Path) -> Request {
         Request {
             input: input.to_path_buf(),
             output: output.to_path_buf(),
             password: None,
+            layer_passwords: Vec::new(),
             overwrite: false,
             limits: Limits::default(),
             media: Media::Image,
@@ -1850,6 +1997,138 @@ mod tests {
             direct_output: false,
             temp_dir: None,
         }
+    }
+
+    #[test]
+    fn nested_archives_accept_distinct_passwords_and_legacy_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let inner = temp.path().join("inner.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&inner).unwrap());
+        zip.start_file("note.txt", SimpleFileOptions::default().with_deprecated_encryption(b"inner-key")).unwrap();
+        zip.write_all(b"inside").unwrap();
+        zip.finish().unwrap();
+        let outer = temp.path().join("outer.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&outer).unwrap());
+        zip.start_file("child.zip", SimpleFileOptions::default().with_deprecated_encryption(b"outer-key")).unwrap();
+        zip.write_all(&fs::read(&inner).unwrap()).unwrap();
+        zip.finish().unwrap();
+        let mut req = request(&outer, &temp.path().join("result"));
+        req.layer_passwords = vec!["outer-key".into(), "inner-key".into()];
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert!(report.password_verified);
+        assert_eq!(fs::read(temp.path().join("result/outer/child.zip/note.txt")).unwrap(), b"inside");
+        req.layer_passwords[1] = "incorrect".into();
+        let wrong = extract(&Request { output: temp.path().join("wrong"), ..req.clone() }).unwrap();
+        assert_eq!(wrong.outcome, "failed", "{wrong:?}");
+        assert_eq!(wrong.error_code.as_deref(), Some("WRONG_PASSWORD"));
+        assert!(!temp.path().join("wrong/outer/child.zip/note.txt").exists());
+        let mut legacy = request(&inner, &temp.path().join("legacy"));
+        legacy.password = Some("inner-key".into());
+        assert_eq!(extract(&legacy).unwrap().outcome, "completed");
+        legacy.output = temp.path().join("empty-slot");
+        legacy.layer_passwords = vec![String::new()];
+        assert_eq!(extract(&legacy).unwrap().error_code.as_deref(), Some("PASSWORD_REQUIRED"));
+    }
+
+    #[test]
+    fn valid_outer_zip_wins_over_embedded_seven_zip_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("payload.txt");
+        fs::write(&data, b"inner").unwrap();
+        let seven = temp.path().join("inner.7z");
+        codec::create(&seven, "7z", "store", Some("secret"), true,
+            &[(data, "payload.txt".into())]).unwrap();
+        let zip = temp.path().join("outer.zip");
+        codec::create(&zip, "zip", "store", None, false,
+            &[(seven, "inner.7z".into())]).unwrap();
+        assert_eq!(prefix_archive_kind(&fs::read(&zip).unwrap()).unwrap().0, ArchiveKind::SevenZip);
+        assert_eq!(detect_archive(&zip).unwrap(), Some(ArchiveKind::Zip));
+        let report = extract(&Request {
+            layer_passwords: vec![String::new(), "secret".into()],
+            ..request(&zip, &temp.path().join("result"))
+        }).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert_eq!(report.archive_count, 2);
+    }
+
+    #[test]
+    fn mixed_five_layers_and_twenty_zip_layers_roundtrip() {
+        for layers in [5usize, 20] {
+            let temp = tempfile::tempdir().unwrap();
+            let original = temp.path().join("照片 测试 文件.txt");
+            fs::write(&original, b"hello").unwrap();
+            let mut inner = original;
+            let mut inner_name = "照片/测试 文件.txt".to_owned();
+            let mut levels = Vec::new();
+            for layer in (0..layers).rev() {
+                let seven_zip = layers == 5 && matches!(layer, 1 | 4);
+                let encrypted = layers == 5 && matches!(layer, 0 | 1 | 4);
+                let extension = if seven_zip { "7z" } else { "zip" };
+                let name = format!("材料{layer}.data.{extension}");
+                let output = temp.path().join(format!("layer-{layer}.{extension}"));
+                let password = encrypted.then(|| format!("test-{layer}"));
+                codec::create(&output, extension, "store", password.as_deref(),
+                    seven_zip && encrypted, &[(inner.clone(), inner_name)])
+                    .unwrap();
+                levels.push(password.unwrap_or_default());
+                inner = output;
+                inner_name = name;
+            }
+            let mut req = request(&inner, &temp.path().join("out"));
+            req.limits.max_depth = layers as u32;
+            req.layer_passwords = levels.into_iter().rev().collect();
+            let done = extract(&req).unwrap();
+            assert_eq!(done.outcome, "completed", "layers={layers}: {done:?}");
+            assert_eq!(done.archive_count, layers as u64, "{done:?}");
+            assert_eq!(done.outputs.len(), 1, "{done:?}");
+            assert_eq!(fs::read(&done.outputs[0]).unwrap(), b"hello");
+            if layers == 5 {
+                req.output = temp.path().join("wrong");
+                req.layer_passwords[4] = "wrong".into();
+                let wrong = extract(&req).unwrap();
+                assert_eq!(wrong.outcome, "failed", "{wrong:?}");
+                assert_eq!(wrong.error_code.as_deref(), Some("DECRYPTION_FAILED"));
+            }
+            req.output = temp.path().join("limited");
+            if layers == 5 { req.layer_passwords[4] = "test-4".into(); }
+            req.limits.max_depth = (layers - 1) as u32;
+            let limited = extract(&req).unwrap();
+            assert_eq!(limited.outcome, "failed", "{limited:?}");
+            assert_eq!(limited.error_code.as_deref(), Some("RESOURCE_LIMIT"));
+        }
+    }
+
+    #[test]
+    fn split_group_is_once_only_and_keeps_sources_on_missing_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("input");
+        fs::create_dir(&root).unwrap();
+        let archive = root.join("split.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("payload.bin", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        zip.write_all(&vec![42u8; 2 * 1024 * 1024 + 53]).unwrap();
+        zip.finish().unwrap();
+        let parts = split::write_parts(&archive, 1024 * 1024).unwrap();
+        let original = fs::read(&archive).unwrap();
+        fs::remove_file(&archive).unwrap();
+        let mut req = request(&root, &temp.path().join("result"));
+        req.delete_source = true;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert_eq!(report.source_count, 1);
+        assert_eq!(report.archive_count, 1);
+        assert_eq!(fs::read(temp.path().join("result/split.zip/payload.bin")).unwrap().len(), 2 * 1024 * 1024 + 53);
+        assert!(parts.iter().all(|path| path.is_file()));
+        let explicit = extract(&Request { input: parts[0].clone(), output: temp.path().join("single"), ..req.clone() }).unwrap();
+        assert_eq!(explicit.source_count, 1);
+        assert_eq!(explicit.outcome, "completed", "{explicit:?}");
+        fs::remove_file(&parts[1]).unwrap();
+        let failed = extract(&Request { output: temp.path().join("missing"), ..req }).unwrap();
+        assert_eq!(failed.outcome, "failed", "{failed:?}");
+        assert!(failed.outputs.is_empty());
+        assert!(parts[0].is_file());
+        assert_eq!(fs::read(&parts[0]).unwrap(), original[..1024 * 1024]);
     }
 
     #[test]
@@ -2372,7 +2651,7 @@ mod tests {
         writer.write_all(&fs::read(&archive).unwrap()).unwrap();
         drop(writer);
         let mut config = request(&disguised, &temp.path().join("result"));
-        config.password = Some("verify-me".into());
+        config.layer_passwords = vec!["verify-me".into()];
         let report = extract(&config).unwrap();
         assert!(report.password_verified);
         assert_eq!(
