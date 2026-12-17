@@ -15,7 +15,7 @@ use std::{
     io::SeekFrom,
     path::{Component, Path as FsPath, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -28,6 +28,23 @@ use tower_http::services::ServeDir;
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 256;
 const MAX_ACTIVE: usize = 4;
+static TASK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn allocate_task_workspace(scratch: &FsPath) -> std::io::Result<(String, TaskWorkspace)> {
+    // create_dir is atomic; never adopt or delete an existing peer's workspace.
+    for _ in 0..32 {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let sequence = TASK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}-{stamp:x}-{sequence:x}", std::process::id());
+        let dir = scratch.join(format!("t{:x}-{stamp:x}-{sequence:x}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, TaskWorkspace::new(dir))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "cannot allocate private workspace"))
+}
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -50,6 +67,99 @@ struct Task {
 }
 struct Running {
     cancel: oneshot::Sender<()>,
+}
+
+// Only a workspace created by this request can be removed. In particular, never
+// sweep the shared scratch directory (which other API instances can use).
+struct TaskWorkspace {
+    path: PathBuf,
+    owned: bool,
+}
+impl TaskWorkspace {
+    fn new(path: PathBuf) -> Self {
+        Self { path, owned: true }
+    }
+
+    async fn cleanup(&mut self) -> std::io::Result<()> {
+        let result = cleanup_path(&self.path).await;
+        if result.is_ok() {
+            self.owned = false;
+        }
+        result
+    }
+
+    async fn keep_result(&mut self, compression: bool) -> std::io::Result<()> {
+        // Transfer ownership of the download directory before any fallible await:
+        // a cleanup error or cancellation must never trigger Drop's full deletion.
+        self.owned = false;
+        let mut first_error = None;
+        for name in if compression { &["i", "t", "organized"][..] } else { &["i", "o", "t", "organized"][..] } {
+            if let Err(error) = cleanup_path(&self.path.join(name)).await {
+                if first_error.is_none() { first_error = Some(error); }
+            }
+        }
+        if let Some(error) = first_error { Err(error) } else { Ok(()) }
+    }
+}
+impl Drop for TaskWorkspace {
+    fn drop(&mut self) {
+        if self.owned {
+            let path = self.path.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if let Err(error) = cleanup_path(&path).await {
+                        eprintln!("Task workspace cleanup failed: {error}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn cleanup_path(path: &FsPath) -> std::io::Result<()> {
+    for attempt in 0..3 {
+        match fs::symlink_metadata(path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(metadata) if is_link(&metadata) || !metadata.is_dir() => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "task workspace is not a directory"));
+            }
+            Ok(_) => {}
+        }
+        match fs::remove_dir_all(path).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if attempt == 2 => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(150 * (attempt + 1))).await,
+        }
+    }
+    unreachable!()
+}
+
+async fn terminate_worker(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+// If an HTTP submit future is dropped while sending the worker its request,
+// terminate and reap the worker before deleting its private workspace.
+struct WorkerStartup {
+    child: Option<tokio::process::Child>,
+    workspace: Option<TaskWorkspace>,
+}
+impl Drop for WorkerStartup {
+    fn drop(&mut self) {
+        if let (Some(mut child), Some(mut workspace)) = (self.child.take(), self.workspace.take()) {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    terminate_worker(&mut child).await;
+                    if let Err(error) = workspace.cleanup().await {
+                        eprintln!("Task workspace cleanup failed: {error}");
+                    }
+                });
+            }
+        }
+    }
 }
 #[derive(Clone)]
 struct App {
@@ -340,33 +450,18 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         Ok(p) => p,
         Err(_) => return bad(StatusCode::TOO_MANY_REQUESTS, "task capacity reached"),
     };
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    // The public ID is opaque; use a compact private directory to preserve path budget.
-    let dir = a.scratch.join(format!(
-        "t{:x}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    // Create synchronously so a dropped request cannot leave an untracked directory
+    // between an async create_dir completion and ownership registration.
+    let (id, mut workspace) = match allocate_task_workspace(&a.scratch) {
+        Ok(allocated) => allocated,
+        Err(_) => return bad(StatusCode::INTERNAL_SERVER_ERROR, "cannot allocate task workspace"),
+    };
+    let dir = workspace.path.clone();
     let input = dir.join("i");
     let output = dir.join("o");
     let temp = dir.join("t");
-    if fs::create_dir(&dir).await.is_err() {
-        return bad(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "cannot allocate task workspace",
-        );
-    }
     if fs::create_dir(&temp).await.is_err() || fs::create_dir(&input).await.is_err() {
-        let _ = fs::remove_dir_all(&dir).await;
+        if workspace.cleanup().await.is_err() { return bad(StatusCode::INTERNAL_SERVER_ERROR, "task workspace cleanup failed"); }
         return bad(
             StatusCode::INTERNAL_SERVER_ERROR,
             "cannot prepare task workspace",
@@ -380,7 +475,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
             Ok(Some(field)) => field,
             Ok(None) => break,
             Err(_) => {
-                let _ = fs::remove_dir_all(&dir).await;
+                let _ = workspace.cleanup().await;
                 return bad(StatusCode::BAD_REQUEST, "invalid multipart upload");
             }
         };
@@ -396,7 +491,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         } else if name == "files" {
             files += 1;
             if files > MAX_FILES {
-                let _ = fs::remove_dir_all(&dir).await;
+                let _ = workspace.cleanup().await;
                 return bad(StatusCode::PAYLOAD_TOO_LARGE, "too many files");
             }
             let fallback = field.file_name().unwrap_or("").to_string();
@@ -406,18 +501,18 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 .cloned()
                 .unwrap_or(fallback);
             if !valid_rel(&rel) {
-                let _ = fs::remove_dir_all(&dir).await;
+                let _ = workspace.cleanup().await;
                 return bad(StatusCode::BAD_REQUEST, "unsafe relative path");
             }
             if uploaded.iter().any(|old: &String| old == &rel || old.starts_with(&format!("{rel}/")) || rel.starts_with(&format!("{old}/"))) {
-                let _ = fs::remove_dir_all(&dir).await;
+                let _ = workspace.cleanup().await;
                 return bad(StatusCode::BAD_REQUEST, "conflicting upload paths");
             }
             uploaded.push(rel.clone());
             let dest = input.join(&rel);
             if let Some(parent) = dest.parent() {
                 if fs::create_dir_all(parent).await.is_err() {
-                    let _ = fs::remove_dir_all(&dir).await;
+                    let _ = workspace.cleanup().await;
                     return bad(StatusCode::BAD_REQUEST, "invalid path");
                 }
             }
@@ -429,7 +524,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
             {
                 Ok(f) => f,
                 Err(_) => {
-                    let _ = fs::remove_dir_all(&dir).await;
+                    let _ = workspace.cleanup().await;
                     return bad(StatusCode::BAD_REQUEST, "duplicate or invalid upload path");
                 }
             };
@@ -439,19 +534,19 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         bytes += ch.len();
                         if bytes > MAX_UPLOAD {
                             drop(f);
-                            let _ = fs::remove_dir_all(&dir).await;
+                            let _ = workspace.cleanup().await;
                             return bad(StatusCode::PAYLOAD_TOO_LARGE, "upload limit exceeded");
                         }
                         if f.write_all(&ch).await.is_err() {
                             drop(f);
-                            let _ = fs::remove_dir_all(&dir).await;
+                            let _ = workspace.cleanup().await;
                             return bad(StatusCode::INTERNAL_SERVER_ERROR, "write failed");
                         }
                     }
                     Ok(None) => break,
                     Err(_) => {
                         drop(f);
-                        let _ = fs::remove_dir_all(&dir).await;
+                        let _ = workspace.cleanup().await;
                         return bad(StatusCode::BAD_REQUEST, "invalid upload stream");
                     }
                 }
@@ -459,7 +554,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         }
     }
     let (Some(c), Some(p)) = (config, paths) else {
-        let _ = fs::remove_dir_all(&dir).await;
+        let _ = workspace.cleanup().await;
         return bad(
             StatusCode::BAD_REQUEST,
             "config and paths JSON parts required",
@@ -470,22 +565,22 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         || (c.organize.is_none() && c.compress.is_none() && (c.limits.max_bytes == 0 || c.limits.max_entries == 0))
         || c.limits.max_depth > 64
     {
-        let _ = fs::remove_dir_all(&dir).await;
+        let _ = workspace.cleanup().await;
         return bad(StatusCode::BAD_REQUEST, "invalid paths/files/limits");
     };
     if p != uploaded {
-        let _ = fs::remove_dir_all(&dir).await;
+        let _ = workspace.cleanup().await;
         return bad(StatusCode::BAD_REQUEST, "paths do not match uploaded files");
     }
     if c.compress.is_some() && c.organize.is_some() {
-        let _ = fs::remove_dir_all(&dir).await;
+        let _ = workspace.cleanup().await;
         return bad(StatusCode::BAD_REQUEST, "incompatible task modes");
     }
     let compression = if let Some(raw) = c.compress.as_ref() {
         match prepare_compression(raw, &uploaded, &input) {
             Ok(value) => Some(value),
             Err(message) => {
-                let _ = fs::remove_dir_all(&dir).await;
+                let _ = workspace.cleanup().await;
                 return bad(StatusCode::BAD_REQUEST, message);
             }
         }
@@ -521,36 +616,29 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                         .collect())
                 })
                 .await;
-            {
-                let mut tasks = state.tasks.lock().unwrap();
-                if let Some(task) = tasks.get_mut(&task_id) {
-                    match prepared {
-                        Ok(Ok(files)) => {
-                            task.status = Status::Succeeded;
-                            task.report = Some(
-                                json!({"outputs":files.iter().map(|f| &f.path).collect::<Vec<_>>(),"source_count":files.len(),"scanned":files.len(),"result_root":".","outcome":"success","message":"整理完成"}),
-                            );
-                        }
-                        _ => {
-                            task.status = Status::Failed;
-                            task.error = Some("整理文件失败".into());
-                            task.error_code = Some("UNKNOWN_ERROR".into());
-                        }
-                    }
-                }
-            }
-            let _ = fs::remove_dir_all(&dir.join("i")).await;
-            let _ = fs::remove_dir_all(&dir.join("t")).await;
-            let _ = fs::remove_dir_all(&dir.join("organized")).await;
-            let failed = {
-                let tasks = state.tasks.lock().unwrap();
-                !matches!(
-                    tasks.get(&task_id).map(|t| &t.status),
-                    Some(Status::Succeeded)
-                )
+            let succeeded = prepared.as_ref().is_ok_and(Result::is_ok);
+            let cleaned = if succeeded {
+                workspace.keep_result(false).await
+            } else {
+                workspace.cleanup().await
             };
-            if failed {
-                let _ = fs::remove_dir_all(&dir).await;
+            let mut tasks = state.tasks.lock().unwrap();
+            if let Some(task) = tasks.get_mut(&task_id) {
+                if let Err(error) = cleaned {
+                    eprintln!("Task workspace cleanup failed: {error}");
+                    task.status = Status::Failed;
+                    task.error = Some("任务缓存清理失败".into());
+                    task.error_code = Some("UNKNOWN_ERROR".into());
+                } else if let Ok(Ok(files)) = prepared {
+                    task.status = Status::Succeeded;
+                    task.report = Some(
+                        json!({"outputs":files.iter().map(|f| &f.path).collect::<Vec<_>>(),"source_count":files.len(),"scanned":files.len(),"result_root":".","outcome":"success","message":"整理完成"}),
+                    );
+                } else {
+                    task.status = Status::Failed;
+                    task.error = Some("整理文件失败".into());
+                    task.error_code = Some("UNKNOWN_ERROR".into());
+                }
             }
         });
         return (
@@ -561,7 +649,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     }
     let is_compression = compression.is_some();
     if is_compression && fs::create_dir(&output).await.is_err() {
-        let _ = fs::remove_dir_all(&dir).await;
+        let _ = workspace.cleanup().await;
         return bad(StatusCode::INTERNAL_SERVER_ERROR, "cannot prepare compression output");
     }
     let msg = if let Some(compress) = compression {
@@ -569,28 +657,33 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     } else {
         json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"layer_passwords":c.layer_passwords,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"})
     };
-    let mut child = match Command::new(&a.worker)
+    let child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .env("TMPDIR", &temp)
         .kill_on_drop(true)
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dir).await;
-            let _ = e;
+        Err(_) => {
+            let _ = workspace.cleanup().await;
             return bad(StatusCode::SERVICE_UNAVAILABLE, "worker unavailable");
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut startup = WorkerStartup { child: Some(child), workspace: Some(workspace) };
+    if let Some(mut stdin) = startup.child.as_mut().unwrap().stdin.take() {
         if stdin
             .write_all((msg.to_string() + "\n").as_bytes())
             .await
             .is_err()
         {
-            let _ = child.kill().await;
-            let _ = fs::remove_dir_all(&dir).await;
+            terminate_worker(startup.child.as_mut().unwrap()).await;
+            if startup.workspace.as_mut().unwrap().cleanup().await.is_err() {
+                return bad(StatusCode::INTERNAL_SERVER_ERROR, "task workspace cleanup failed");
+            }
             return bad(StatusCode::INTERNAL_SERVER_ERROR, "worker stdin failed");
         }
     }
@@ -618,8 +711,29 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     let task_dir = dir.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        let mut child = child;
-        let result = tokio::select! {_ = cancel_rx=>{let _=child.start_kill();let _=child.wait().await;Err("cancelled".to_string())},res=tokio::time::timeout(Duration::from_secs(3600),async{let mut reader=BufReader::new(child.stdout.take().unwrap());let mut last=String::new();loop{let mut line=String::new();let n=reader.read_line(&mut line).await?;if n==0{break}if !line.trim().is_empty(){last=line}}let status=child.wait().await?;Ok::<_,std::io::Error>((status,last))})=>match res{Ok(v)=>v.map_err(|e|e.to_string()),Err(_)=>{let _=child.start_kill();Err("worker timed out".into())}}};
+        let child = startup.child.as_mut().unwrap();
+        let result = tokio::select! {
+            _ = cancel_rx => Err("cancelled".to_string()),
+            res = tokio::time::timeout(Duration::from_secs(3600), async {
+                let mut reader = BufReader::new(child.stdout.take().unwrap());
+                let mut last = String::new();
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).await?;
+                    if n == 0 { break; }
+                    if !line.trim().is_empty() { last = line; }
+                }
+                let status = child.wait().await?;
+                Ok::<_,std::io::Error>((status, last))
+            }) => match res {
+                Ok(v) => v.map_err(|_| "worker unavailable".to_string()),
+                Err(_) => Err("worker timed out".to_string()),
+            }
+        };
+        // On every error (including a read failure), the Worker must exit and be
+        // reaped before touching its files; timeout() alone drops only the wait future.
+        if result.is_err() { terminate_worker(child).await; }
+        startup.child.take();
         b.children.lock().unwrap().remove(&tid);
         let (mut status, mut report, mut error, mut error_code) =
             (Status::Failed, None, None, None);
@@ -719,14 +833,17 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
                 }
             }
         }
-        let task_dir = task_dir;
-        if matches!(status, Status::Succeeded) {
-            let _ = fs::remove_dir_all(task_dir.join("i")).await;
-            if !is_compression { let _ = fs::remove_dir_all(task_dir.join("o")).await; }
-            let _ = fs::remove_dir_all(task_dir.join("t")).await;
-            let _ = fs::remove_dir_all(task_dir.join("organized")).await;
+        let workspace = startup.workspace.as_mut().unwrap();
+        let cleaned = if matches!(status, Status::Succeeded) {
+            workspace.keep_result(is_compression).await
         } else {
-            let _ = fs::remove_dir_all(&task_dir).await;
+            workspace.cleanup().await
+        };
+        if let Err(cleanup_error) = cleaned {
+            eprintln!("Task workspace cleanup failed: {cleanup_error}");
+            status = Status::Failed;
+            error = Some("任务缓存清理失败".into());
+            error_code = Some("UNKNOWN_ERROR".into());
         }
         if let Some(t) = b.tasks.lock().unwrap().get_mut(&tid) {
             t.status = status;
@@ -1131,6 +1248,86 @@ fn open_in_browser(_target: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn task_fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let scratch = (0..32).find_map(|_| {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("qe-api-isolated-{}-{stamp:x}-{sequence:x}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => Some(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => panic!("cannot create test fixture: {error}"),
+            }
+        }).expect("unique test fixture");
+        let own = scratch.join("own");
+        let peer = scratch.join("peer");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::create_dir(&peer).unwrap();
+        for part in ["i", "t", "o"] {
+            std::fs::create_dir(own.join(part)).unwrap();
+        }
+        std::fs::write(peer.join("unrelated.txt"), b"peer-owned").unwrap();
+        (scratch, own, peer)
+    }
+
+    #[test]
+    fn concurrent_allocations_create_disjoint_private_workspaces() {
+        let (scratch, own, peer) = task_fixture();
+        let (first_id, mut first) = allocate_task_workspace(&scratch).unwrap();
+        let (second_id, mut second) = allocate_task_workspace(&scratch).unwrap();
+        assert_ne!(first_id, second_id);
+        assert_ne!(first.path, second.path);
+        assert!(first.path.is_dir() && second.path.is_dir());
+        assert!(std::fs::read(peer.join("unrelated.txt")).is_ok());
+        // The test creates only its own fixture; do not sweep a shared scratch root.
+        first.owned = false;
+        second.owned = false;
+        assert!(own.is_dir());
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_extraction_keeps_zip_only_and_never_deletes_peer() {
+        let (scratch, own, peer) = task_fixture();
+        std::fs::write(own.join("result.zip"), b"download").unwrap();
+        for part in ["i", "t", "o"] {
+            std::fs::write(own.join(part).join("temporary"), b"private").unwrap();
+        }
+        let mut workspace = TaskWorkspace::new(own.clone());
+        workspace.keep_result(false).await.unwrap();
+        assert_eq!(std::fs::read(own.join("result.zip")).unwrap(), b"download");
+        for part in ["i", "t", "o"] { assert!(!own.join(part).exists()); }
+        assert_eq!(std::fs::read(peer.join("unrelated.txt")).unwrap(), b"peer-owned");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_compression_keeps_separate_download_volumes() {
+        let (scratch, own, peer) = task_fixture();
+        std::fs::write(own.join("o").join("archive.001"), b"volume").unwrap();
+        std::fs::write(own.join("t").join("temporary"), b"private").unwrap();
+        let mut workspace = TaskWorkspace::new(own.clone());
+        workspace.keep_result(true).await.unwrap();
+        assert_eq!(std::fs::read(own.join("o/archive.001")).unwrap(), b"volume");
+        assert!(!own.join("i").exists());
+        assert!(!own.join("t").exists());
+        assert_eq!(std::fs::read(peer.join("unrelated.txt")).unwrap(), b"peer-owned");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_task_cleans_own_directory_only() {
+        let (scratch, own, peer) = task_fixture();
+        std::fs::write(own.join("i").join("upload"), b"private").unwrap();
+        let mut workspace = TaskWorkspace::new(own.clone());
+        workspace.cleanup().await.unwrap();
+        assert!(!own.exists());
+        assert_eq!(std::fs::read(peer.join("unrelated.txt")).unwrap(), b"peer-owned");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
     #[test]
     fn compression_sources_must_belong_to_current_upload() {
         let dir = std::env::temp_dir().join(format!("qe-api-source-test-{}", std::process::id()));

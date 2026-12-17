@@ -1,5 +1,5 @@
 {
-  "name": "quick-extract", "version": "0.7.2", "private": true, "type": "module",
+  "name": "quick-extract", "version": "0.7.3", "private": true, "type": "module",
   "workspaces": ["apps/web", "apps/desktop", "packages/ui"],
   "scripts": {
     "dev:web": "vite --config apps/web/vite.config.ts",

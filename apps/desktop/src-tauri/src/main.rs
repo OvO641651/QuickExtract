@@ -2,6 +2,8 @@
 
 mod vault;
 mod move_paths;
+mod cache_policy;
+mod cache_store;
 
 use quickextract_core::{move_batch, organize::{self, Options, Plan}};
 use serde_json::{json, Value};
@@ -143,40 +145,52 @@ fn worker_path() -> Result<PathBuf, String> {
     Ok(app_directory()?.join("quickextract-worker.exe"))
 }
 
-fn worker_temp_dir_for_project(
-    config: &Value,
-    project_root: &Path,
-) -> Result<Option<String>, String> {
-    match config["temp_mode"].as_str().unwrap_or("auto") {
-        "auto" => Ok(Some(
-            project_root
-                .join(".work")
-                .join("t")
-                .to_string_lossy()
-                .into_owned(),
-        )),
-        "output" => Ok(None),
-        "app" => Ok(Some(
-            project_root
-                .join(".work")
-                .join("t")
-                .to_string_lossy()
-                .into_owned(),
-        )),
-        "custom" => config["temp_dir"]
-            .as_str()
-            .map(str::trim)
-            .filter(|path| !path.is_empty() && Path::new(path).is_absolute())
-            .map(|path| Some(path.to_owned()))
-            .ok_or_else(|| "请选择有效的绝对临时目录".into()),
-        _ => Err("无效的临时目录模式".into()),
-    }
+fn cache_index(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("cache-v1"))
 }
-fn worker_temp_dir(config: &Value) -> Result<Option<String>, String> {
-    if config["temp_mode"] == "output" {
-        return Ok(None);
-    }
-    worker_temp_dir_for_project(config, &project_directory()?)
+fn cache_legacy() -> Result<PathBuf, String> {
+    Ok(project_directory()?.join(".work").join("t"))
+}
+#[tauri::command]
+async fn cache_plan(config: Value) -> Result<Value, String> {
+    let legacy = cache_legacy()?;
+    tauri::async_runtime::spawn_blocking(move || cache_policy::plan(&config, &legacy))
+        .await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
+async fn cache_list(app: tauri::AppHandle) -> Result<Value, String> {
+    let index = cache_index(&app)?;
+    let legacy = cache_legacy()?;
+    tauri::async_runtime::spawn_blocking(move || cache_store::list(&index, &legacy))
+        .await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
+async fn cache_clean(ids: Vec<String>, app: tauri::AppHandle, activity: State<'_, Arc<Activity>>) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let index = cache_index(&app)?;
+    let legacy = cache_legacy()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        cache_store::clean(&index, &legacy, &ids)
+    }).await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
+async fn cache_clean_legacy(id: String, confirmation: String, activity: State<'_, Arc<Activity>>) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let legacy = cache_legacy()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        cache_store::clean_legacy_confirmed(&legacy, &id, &confirmation)
+    }).await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
+async fn cache_open(id: String, app: tauri::AppHandle) -> Result<(), String> {
+    let index = cache_index(&app)?;
+    let legacy = cache_legacy()?;
+    tauri::async_runtime::spawn_blocking(move || cache_store::open(&index, &legacy, &id))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -261,7 +275,7 @@ async fn probe_output(payload: Value) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn task_request(config: &Value, id: &str) -> Result<Value, String> {
+fn task_request(config: &Value, id: &str, temp_dir: Option<&Path>) -> Result<Value, String> {
     let output = config["output_dir"]
         .as_str()
         .filter(|path| !path.trim().is_empty() && Path::new(path).is_absolute())
@@ -279,7 +293,7 @@ fn task_request(config: &Value, id: &str) -> Result<Value, String> {
         .as_str()
         .filter(|path| !path.trim().is_empty())
         .ok_or("请选择输入目录")?;
-    let temp_dir = worker_temp_dir(config)?;
+    let temp_dir = temp_dir.ok_or("未设置受管任务缓存目录")?;
     Ok(json!({
         "id":id,"input":input,"output":output,"password":config["password"],
         "layer_passwords":config["layer_passwords"],
@@ -306,6 +320,7 @@ fn start_task(
     config: Value,
     tasks: State<'_, Tasks>,
     activity: State<'_, Arc<Activity>>,
+    app: tauri::AppHandle,
 ) -> Result<Value, String> {
     let compressing = config.get("compress").is_some();
     activity.reserve()?;
@@ -318,36 +333,69 @@ fn start_task(
             .unwrap()
             .as_nanos()
     );
-    let request = task_request(&config, &id)?;
+    let plan = if compressing { None } else {
+        let preflight = cache_policy::plan(&config, &cache_legacy()?)?;
+        if preflight["ok"] != true { return Err(preflight["warning"].as_str().unwrap_or("缓存空间不足").into()); }
+        Some(preflight)
+    };
     let worker = worker_path()?;
-    let scratch = project_directory()?.join(".work").join("t").join(&id);
-    fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    // Compression keeps its historical private scratch and is not governed by the extraction cache policy.
+    let scratch = if compressing {
+        let path = project_directory()?.join(".work").join("t").join(&id);
+        fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+        Some(path)
+    } else { None };
+    let mut lease = if let Some(plan) = &plan {
+        let base = Path::new(plan["path"].as_str().ok_or("缓存计划目录无效")?);
+        Some(cache_store::create(&cache_index(&app)?, base)?)
+    } else { None };
+    let request = match task_request(&config, &id, lease.as_ref().map(|lease| lease.path.as_path())) {
+        Ok(request) => request,
+        Err(error) => {
+            if let Some(lease) = lease.take() { let _ = lease.finish(); }
+            if let Some(scratch) = &scratch { let _ = fs::remove_dir_all(scratch); }
+            return Err(error);
+        }
+    };
     let mut command = Command::new(worker);
-    command
-        .creation_flags(0x08000000)
-        .env("TEMP", &scratch)
-        .env("TMP", &scratch)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.creation_flags(0x08000000);
+    if let (Some(lease), Some(plan)) = (&lease, &plan) {
+        command.env("TEMP", &lease.path).env("TMP", &lease.path)
+            .env("QE_CACHE_RESERVE_BYTES", plan["reserve_bytes"].as_u64().unwrap_or(0).to_string())
+            .env("QE_OUTPUT_RESERVE_BYTES", plan["output_reserve_bytes"].as_u64().unwrap_or(0).to_string());
+    } else if let Some(scratch) = &scratch {
+        command.env("TEMP", scratch).env("TMP", scratch);
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut process = match command.spawn() {
         Ok(process) => process,
         Err(error) => {
-            let _ = fs::remove_dir_all(&scratch);
+            if let Some(lease) = lease.take() { let _ = lease.finish(); }
+            if let Some(scratch) = &scratch { let _ = fs::remove_dir_all(scratch); }
             return Err(error.to_string());
         }
     };
-    let mut stdin = process.stdin.take().unwrap();
-    let line = format!("{request}\n");
-    if let Err(error) = stdin.write_all(line.as_bytes()) {
+    let write = process.stdin.take().ok_or_else(|| "解压工作进程无法接收请求".to_string())
+        .and_then(|mut stdin| stdin.write_all(format!("{request}\n").as_bytes()).map_err(|e| e.to_string()));
+    if let Err(error) = write {
         let _ = process.kill();
         let _ = process.wait();
-        let _ = fs::remove_dir_all(&scratch);
+        if let Some(lease) = lease.take() { let _ = lease.finish(); }
+        if let Some(scratch) = &scratch { let _ = fs::remove_dir_all(scratch); }
         return Err(error.to_string());
     }
-    drop(stdin);
-    let stdout = process.stdout.take().unwrap();
-    let snapshot = json!({"id":id,"status":"running","message":if compressing {"正在压缩归档"} else {"正在扫描和解压归档"}});
+    let stdout = match process.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = process.kill();
+            let _ = process.wait();
+            if let Some(lease) = lease.take() { let _ = lease.finish(); }
+            if let Some(scratch) = &scratch { let _ = fs::remove_dir_all(scratch); }
+            return Err("解压工作进程未返回结果".into());
+        }
+    };
+    let cache_path = lease.as_ref().map(|lease| lease.path.to_string_lossy().into_owned());
+    let snapshot = json!({"id":id,"status":"running","cache_path":cache_path,"message":if compressing {"正在压缩归档"} else {"正在扫描和解压归档"}});
     let task = Task {
         snapshot: Arc::new(Mutex::new(snapshot.clone())),
         process: Arc::new(Mutex::new(process)),
@@ -372,10 +420,20 @@ fn start_task(
         });
         let start = Instant::now();
         let mut timed_out = false;
+        let mut disk_exhausted: Option<&'static str> = None;
+        let mut last_space_check = Instant::now() - Duration::from_secs(1);
+        let mut process_error = None;
         loop {
             let mut child = task.process.lock().unwrap();
-            if child.try_wait().ok().flatten().is_some() {
-                break;
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {},
+                Err(error) => {
+                    process_error = Some(format!("无法监测工作进程：{error}"));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
             }
             if start.elapsed() > timeout {
                 timed_out = true;
@@ -383,20 +441,44 @@ fn start_task(
                 let _ = child.wait();
                 break;
             }
+            if !compressing && lease.is_some() && last_space_check.elapsed() >= Duration::from_secs(1) {
+                last_space_check = Instant::now();
+                if let Some(plan) = &plan {
+                    let cache_reserve = plan["reserve_bytes"].as_u64().unwrap_or(0);
+                    let output_reserve = plan["output_reserve_bytes"].as_u64().unwrap_or(0);
+                    let output = config["output_dir"].as_str().map(Path::new);
+                    let cache_low = lease.as_ref().and_then(|lease| cache_policy::free_space(&lease.path).ok())
+                        .is_some_and(|free| free < cache_reserve);
+                    let output_low = output.and_then(|path| cache_policy::free_space(path).ok())
+                        .is_some_and(|free| free < output_reserve);
+                    if cache_low || output_low {
+                        disk_exhausted = Some(if cache_low { "CACHE_DISK_FULL" } else { "OUTPUT_DISK_FULL" });
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
             drop(child);
             std::thread::sleep(Duration::from_millis(100));
         }
-        let report = reader
-            .join()
-            .ok()
-            .and_then(Result::ok)
+        let report = reader.join().ok().and_then(Result::ok)
             .and_then(|buf| serde_json::from_slice::<Value>(&buf).ok());
-        let _ = fs::remove_dir_all(&scratch);
+        let cleanup = if let Some(lease) = lease.take() { lease.finish() }
+            else if let Some(scratch) = &scratch {
+                let result = fs::remove_dir_all(scratch);
+                json!({"released_bytes":0,"pending_bytes":0,
+                    "errors":result.err().map(|error| vec![error.to_string()]).unwrap_or_default()})
+            } else { json!({"released_bytes":0,"pending_bytes":0,"errors":[]}) };
         let mut snapshot = task.snapshot.lock().unwrap();
         if snapshot["status"] == "cancelling" {
             *snapshot = json!({"id":id,"status":"cancelled","message":"任务已取消"});
         } else if timed_out {
             *snapshot = json!({"id":id,"status":"failed","error":"任务已超过处理时限"});
+        } else if let Some(code) = disk_exhausted {
+            *snapshot = json!({"id":id,"status":"failed","error_code":code,"error":"磁盘可用空间低于安全预留，任务已停止"});
+        } else if let Some(error) = process_error {
+            *snapshot = json!({"id":id,"status":"failed","error":error});
         } else if let Some(report) = report {
             let success = report["ok"] == true;
             let message = report["message"]
@@ -428,6 +510,8 @@ fn start_task(
         } else {
             *snapshot = json!({"id":id,"status":"failed","error":"解压工作进程未返回结果"});
         }
+        snapshot["cache_path"] = json!(cache_path);
+        snapshot["cleanup"] = cleanup;
     });
     Ok(snapshot)
 }
@@ -837,50 +921,22 @@ mod tests {
         );
     }
     #[test]
-    fn temp_mode_maps_to_optional_worker_path() {
-        let project = Path::new(r"D:\QuickExtract");
-        assert_eq!(
-            worker_temp_dir_for_project(&json!({"temp_mode":"auto","temp_dir":"ignored"}), project)
-                .unwrap(),
-            Some(r"D:\QuickExtract\.work\t".into())
-        );
-        assert_eq!(
-            worker_temp_dir_for_project(&json!({"temp_mode":"app"}), project).unwrap(),
-            Some(r"D:\QuickExtract\.work\t".into())
-        );
-        assert_eq!(
-            worker_temp_dir_for_project(
-                &json!({"temp_mode":"output","temp_dir":"ignored"}),
-                project
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            worker_temp_dir_for_project(
-                &json!({"temp_mode":"custom","temp_dir":r"C:\scratch"}),
-                project
-            )
-            .unwrap(),
-            Some(r"C:\scratch".into())
-        );
-        assert!(worker_temp_dir_for_project(
-            &json!({"temp_mode":"custom","temp_dir":"relative"}),
-            project
-        )
-        .is_err());
-        assert!(worker_temp_dir_for_project(&json!({"temp_mode":"not-a-mode"}), project).is_err());
+    fn task_request_uses_managed_cache_path() {
+        let config = json!({"input_dir":r"C:\input", "output_dir":r"C:\output", "temp_mode":"custom", "temp_dir":r"D:\scratch"});
+        assert!(task_request(&config, "test", None).is_err());
+        let request = task_request(&config, "test", Some(Path::new(r"D:\scratch\managed"))).unwrap();
+        assert_eq!(request["temp_dir"], r"D:\scratch\managed");
     }
     #[test]
     fn compression_task_requires_absolute_paths_and_extract_password_layers_pass_through() {
         let config = json!({"output_dir":r"C:\output", "compress":{"sources":[{"id":"source","path":r"C:\photos"}],"projects":[]}});
-        let request = task_request(&config, "test").unwrap();
+        let request = task_request(&config, "test", None).unwrap();
         assert_eq!(request["op"], "compress");
         assert_eq!(request["id"], "test");
         assert_eq!(request["compress"], config["compress"]);
-        assert!(task_request(&json!({"output_dir":"relative","compress":config["compress"]}), "id").is_err());
-        assert!(task_request(&json!({"output_dir":r"C:\output","compress":{"sources":[{"id":"a","path":"relative"}]}}), "id").is_err());
-        let extraction = task_request(&json!({"input_dir":"input","output_dir":r"C:\output","temp_mode":"output","layer_passwords":["outer","inner"]}), "extract").unwrap();
+        assert!(task_request(&json!({"output_dir":"relative","compress":config["compress"]}), "id", None).is_err());
+        assert!(task_request(&json!({"output_dir":r"C:\output","compress":{"sources":[{"id":"a","path":"relative"}]}}), "id", None).is_err());
+        let extraction = task_request(&json!({"input_dir":"input","output_dir":r"C:\output","temp_mode":"output","layer_passwords":["outer","inner"]}), "extract", Some(Path::new(r"C:\cache\task"))).unwrap();
         assert_eq!(extraction["layer_passwords"], json!(["outer", "inner"]));
     }
     #[test]
@@ -910,6 +966,8 @@ fn main() {
         .manage(Mover::default())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let index = cache_index(app.handle()).map_err(std::io::Error::other)?;
+            std::thread::spawn(move || { let _ = cache_store::recover(&index); });
             let directory = data_directory()
                 .map_err(std::io::Error::other)?
                 .join("runtime");
@@ -923,6 +981,11 @@ fn main() {
             start_task,
             get_task_status,
             cancel_task,
+            cache_plan,
+            cache_list,
+            cache_clean,
+            cache_clean_legacy,
+            cache_open,
             probe_output,
             open_vault_window,
             vault_list,
@@ -942,6 +1005,35 @@ fn main() {
             move_undo,
             move_recover
         ])
-        .run(tauri::generate_context!())
-        .expect("启动快速解压失败");
+        .build(tauri::generate_context!())
+        .expect("构建快速解压应用失败")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                // Keep the runtime alive while worker watchers wait and finish their leases.
+                let tasks = app.state::<Tasks>();
+                let pending: Vec<Task> = tasks.lock().unwrap().values().filter(|task| {
+                    matches!(task.snapshot.lock().unwrap()["status"].as_str(), Some("running" | "cancelling"))
+                }).cloned().collect();
+                if !pending.is_empty() {
+                    api.prevent_exit();
+                    for task in &pending {
+                        let mut snapshot = task.snapshot.lock().unwrap();
+                        if snapshot["status"] == "running" {
+                            snapshot["status"] = json!("cancelling");
+                            snapshot["message"] = json!("程序退出，正在清理临时文件");
+                        }
+                        let _ = task.process.lock().unwrap().kill();
+                    }
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        for task in pending {
+                            while matches!(task.snapshot.lock().unwrap()["status"].as_str(), Some("running" | "cancelling")) {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        app.exit(0);
+                    });
+                }
+            }
+        });
 }

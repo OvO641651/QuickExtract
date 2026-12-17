@@ -159,7 +159,7 @@ export function CompressPage({ mode, onActiveChange }: { mode: Mode; onActiveCha
     try {
       setError(''); const { compress, uploads } = prepare();
       // An empty uniform password is intentional: each layer carries only its own secret.
-      const config: TaskConfig = { input_dir: '', output_dir: mode === 'desktop' ? output : '', password: '', overwrite: false, delete_source: false, media_only: false, engine: 'auto', media: 'all', max_depth: 20, max_files: 100000, max_bytes: 20 * 1024 ** 3, nested_min_bytes: 0, compact_dirs: false, create_result_folder: false, direct_output: false, temp_mode: 'auto', temp_dir: '', compress };
+      const config: TaskConfig = { input_dir: '', output_dir: mode === 'desktop' ? output : '', password: '', overwrite: false, delete_source: false, media_only: false, engine: 'auto', media: 'all', max_depth: 20, max_files: 100000, max_bytes: 20 * 1024 ** 3, nested_min_bytes: 0, compact_dirs: false, create_result_folder: false, direct_output: false, temp_mode: 'auto', temp_dir: '', reserve_system_gib: 3, reserve_other_gib: 2, compress };
       setBusy(true); setTask(null);
       try { setTask(await bridge.start(config, uploads)); } finally { setBusy(false); }
     } catch (e) { setError(message(e)); } finally { guard.current = false; }

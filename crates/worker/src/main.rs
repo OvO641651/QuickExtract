@@ -319,6 +319,24 @@ mod tests {
         assert!(serde_json::from_str::<Envelope>(r#"{"op":"unknown","id":"c","compress":{},"output":"C:/out"}"#).is_err());
     }
     #[test]
+    fn managed_cache_worker_lock_and_unmanaged_temp_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".quickextract-cache");
+        let managed = root.join("task-123");
+        std::fs::create_dir_all(&managed).unwrap();
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "input":"placeholder.zip", "output":"result", "temp_dir":managed
+        })).unwrap();
+        let held = task_lock(&request).unwrap();
+        assert!(held.is_some());
+        assert!(managed.join("worker.lock").is_file());
+        #[cfg(windows)]
+        assert!(task_lock(&request).is_err());
+        drop(held);
+        request.temp_dir = Some(dir.path().join("nonexistent-unmanaged"));
+        assert!(task_lock(&request).unwrap().is_none());
+    }
+    #[test]
     fn fallback_error_is_structured_and_never_echoes_paths_or_secrets() {
         let request: Request = serde_json::from_value(serde_json::json!({
             "input":"C:/private/archive.zip","output":"C:/private/out","password":"dont-print-me"
@@ -331,6 +349,42 @@ mod tests {
         assert!(!text.contains("dont-print-me"));
         assert!(!text.contains("C:/private"));
     }
+}
+
+/// Hold a Windows-exclusive lock for the entire extraction request so startup
+/// cache collection cannot remove a live task's temporary files.
+fn task_lock(request: &Request) -> io::Result<Option<std::fs::File>> {
+    let Some(temp) = request.temp_dir.as_ref() else { return Ok(None); };
+    let task = temp.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    let parent = temp.parent().and_then(|p| p.file_name()).and_then(|name| name.to_str()).unwrap_or("");
+    if parent != ".quickextract-cache" || !(task.starts_with("task-") || task.starts_with("qe-")) {
+        return Ok(None); // Non-managed temp directories retain their previous behavior.
+    }
+    let directory = std::fs::canonicalize(temp)?;
+    if directory.file_name() != temp.file_name() || directory.parent().and_then(|p| p.file_name()) != temp.parent().and_then(|p| p.file_name()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "managed cache path changed"));
+    }
+    let path = directory.join("worker.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "managed worker lock is not regular"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "managed worker lock is reparse point"));
+            }
+        }
+    }
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).create(true).share_mode(0).open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).open(path)?;
+    Ok(Some(file))
 }
 
 fn main() {
@@ -386,7 +440,8 @@ fn main() {
                     steps: Some(diagnostic.steps),
                 }
             }
-            Ok(Envelope::Extract { id, request }) => match extract(&request) {
+            Ok(Envelope::Extract { id, request }) => match task_lock(&request).map_err(|_| ()) {
+                Ok(_lock) => match extract(&request) {
                 Ok(report) => {
                     let report = normalize_worker_report(report);
                     Response {
@@ -414,6 +469,14 @@ fn main() {
                         available_bytes: None,
                         steps: None,
                     }
+                }
+                },
+                Err(_) => {
+                    let mut report = fallback_report(&request);
+                    report.error_code = Some("ACCESS_DENIED".into());
+                    report.message = "临时缓存任务目录无效或已被占用".into();
+                    Response { id, ok: false, error: Some(report.message.clone()), report: Some(report),
+                        compress_result: None, available_bytes: None, steps: None }
                 }
             },
             Err(_err) => Response {

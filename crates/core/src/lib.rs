@@ -4,6 +4,7 @@ pub mod codec;
 pub mod compress;
 pub mod split;
 mod native_extract;
+mod offset_reader;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,8 @@ fn issue_message(code: &str) -> &'static str {
         "INDEX_CONFLICT" => "输出位置的解压索引被占用或损坏，请更换目录或手动检查该文件",
         "LOW_INTEGRITY" => "进程完整性级别不足",
         "DISK_FULL" => "磁盘可用空间不足",
+        "CACHE_DISK_FULL" => "缓存所在磁盘可用空间不足",
+        "OUTPUT_DISK_FULL" => "输出所在磁盘可用空间不足",
         "PATH_TOO_LONG" => "文件路径过长",
         "FILE_IN_USE" => "文件正在被使用",
         "ENGINE_MISSING" => "解压引擎不可用",
@@ -105,6 +108,11 @@ fn zip_error(error: ZipError, encrypted: bool, password: bool) -> anyhow::Error 
 fn seven_zip_error(text: &str, password: bool) -> &'static str {
     let text = text.to_ascii_lowercase();
     let lines: Vec<_> = text.lines().map(str::trim).collect();
+    if lines.iter().any(|line| line.contains("there is not enough space on the disk")
+        || line.contains("no space left on device")
+        || line.contains("not enough space on disk")) {
+        return "CACHE_DISK_FULL";
+    }
     if lines
         .iter()
         .any(|line| *line == "wrong password" || *line == "incorrect password")
@@ -711,6 +719,34 @@ fn available_space(path: &Path) -> std::io::Result<u64> {
     Ok((data.f_bavail as u64).saturating_mul(data.f_frsize as u64))
 }
 
+/// Reserve space independently on staging and destination volumes. Missing or invalid
+/// environment values preserve the original zero-reserve behavior.
+fn reserve_bytes(cache: bool) -> u64 {
+    let key = if cache { "QE_CACHE_RESERVE_BYTES" } else { "QE_OUTPUT_RESERVE_BYTES" };
+    std::env::var(key).ok().filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok()).unwrap_or(0)
+}
+
+fn check_space_available(available: u64, required: u64, reserve: u64, cache: bool) -> Result<()> {
+    if available < required.saturating_add(reserve) || required.checked_add(reserve).is_none() {
+        return Err(ExtractError(if cache { "CACHE_DISK_FULL" } else { "OUTPUT_DISK_FULL" }).into());
+    }
+    Ok(())
+}
+
+fn write_error(error: std::io::Error, cache: bool) -> anyhow::Error {
+    if matches!(error.raw_os_error(), Some(112 | 28)) {
+        ExtractError(if cache { "CACHE_DISK_FULL" } else { "OUTPUT_DISK_FULL" }).into()
+    } else {
+        error.into()
+    }
+}
+
+fn check_space(path: &Path, required: u64, cache: bool) -> Result<()> {
+    let available = available_space(path).map_err(|error| output_io_error("查询可用空间", path, error))?;
+    check_space_available(available, required, reserve_bytes(cache), cache)
+}
+
 fn create_result_marker(root: &Path) -> Result<()> {
     let marker = root.join(RESULT_MARKER);
     // create_new avoids truncating a marker already in use by another run.
@@ -1082,6 +1118,9 @@ fn commit_file(staged: &Path, out: &Path, overwrite: bool, protected: &[PathBuf]
     if existing && !overwrite {
         return Err(anyhow!("提交目标文件 {}: 文件已存在", out.display()));
     }
+    if let Some(parent) = out.parent() {
+        check_space(parent, 0, false)?;
+    }
     match move_same_volume(staged, out, overwrite) {
         Ok(()) => return Ok(()),
         #[cfg(windows)]
@@ -1098,12 +1137,7 @@ fn commit_file(staged: &Path, out: &Path, overwrite: bool, protected: &[PathBuf]
         .len();
     let available =
         available_space(parent).map_err(|error| output_io_error("查询可用空间", parent, error))?;
-    if available < source_len {
-        return Err(anyhow!(
-            "复制到 {}: 可用空间不足 (需要 {source_len} 字节，可用 {available} 字节)",
-            out.display()
-        ));
-    }
+    check_space_available(available, source_len, reserve_bytes(false), false)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".quickextract-commit-")
         .tempfile_in(parent)
@@ -1120,9 +1154,12 @@ fn commit_file(staged: &Path, out: &Path, overwrite: bool, protected: &[PathBuf]
         if n == 0 {
             break;
         }
+        if copied % (16 * 1024 * 1024) < n as u64 {
+            check_space(parent, n as u64, false)?;
+        }
         temporary
             .write_all(&buffer[..n])
-            .map_err(|error| output_io_error("复制提交文件", out, error))?;
+            .map_err(|error| write_error(error, false).context("复制提交文件"))?;
         hash.update(&buffer[..n]);
         copied += n as u64;
     }
@@ -1228,6 +1265,11 @@ fn extract_zip_archive(
     let mut archive = ZipArchive::new(File::open(src)?)?;
     report.archive_count += 1;
     let stage = staging_dir(req, dest, ".quickextract-")?;
+    let declared = (0..archive.len()).try_fold(0u64, |sum, index| {
+        let file = archive.by_index_raw(index)?;
+        sum.checked_add(file.size()).ok_or_else(|| anyhow::Error::new(ExtractError("RESOURCE_LIMIT")))
+    })?;
+    check_space(stage.path(), declared, true)?;
     let mut staged_files = Vec::new();
     let extraction = (|| -> Result<()> {
         for index in 0..archive.len() {
@@ -1250,7 +1292,7 @@ fn extract_zip_archive(
             }
             let encrypted = entry.encrypted();
             let staged = stage.path().join(format!("{index}.part"));
-            let mut writer = File::create(&staged)?;
+            let mut writer = File::create(&staged).map_err(|error| write_error(error, true))?;
             // Each nested ZIP frame remains live while its child is unpacked.
             // A stack-allocated 64 KiB buffer at every layer overflows worker
             // threads well before the configured 20-level depth limit.
@@ -1281,7 +1323,10 @@ fn extract_zip_archive(
                 if report.bytes > req.limits.max_bytes {
                     return Err(ExtractError("RESOURCE_LIMIT").into());
                 }
-                writer.write_all(&buffer[..read])?;
+                if report.bytes % (16 * 1024 * 1024) < read as u64 {
+                    check_space(stage.path(), read as u64, true)?;
+                }
+                writer.write_all(&buffer[..read]).map_err(|error| write_error(error, true))?;
             }
             drop(writer);
             if encrypted {
@@ -1336,33 +1381,36 @@ fn extract_7zip_archive(
         header.truncate(read);
         header
     }).is_some_and(|(kind, _)| kind == ArchiveKind::SevenZip);
-    if native_7z && password.is_some() {
+    if native_7z {
         let stage = staging_dir(req, dest, ".quickextract-7z-")?;
-        let stripped = stage.path().join("input.7z");
         let mut header = vec![0u8; 65536 + 32];
         let read = File::open(src)?.read(&mut header)?;
         let prefix = prefix_archive_kind(&header[..read]).map(|(_, offset)| offset).unwrap_or(0);
-        let archive_input = if prefix > 0 {
-            let mut source = File::open(src)?;
-            source.seek(SeekFrom::Start(prefix as u64))?;
-            std::io::copy(&mut source, &mut File::create(&stripped)?)?;
-            stripped.as_path()
-        } else { src };
-        let (files, size, verified) = native_extract::unpack(
-            archive_input, stage.path(), password,
+        let unpacked = native_extract::unpack(
+            src, prefix as u64, stage.path(), password,
             req.limits.max_bytes.saturating_sub(report.bytes),
             req.limits.max_entries.saturating_sub(report.entries),
-        )?;
-        report.archive_count += 1;
-        report.bytes = report.bytes.checked_add(size).ok_or(ExtractError("RESOURCE_LIMIT"))?;
-        report.password_verified |= verified;
-        report.engine = "rust-zip+sevenz-rust2".into();
-        return deliver_staged_files(&files, dest, req, depth, report, protected);
+        );
+        match unpacked {
+            Ok((files, size, verified)) => {
+                report.archive_count += 1;
+                report.bytes = report.bytes.checked_add(size).ok_or(ExtractError("RESOURCE_LIMIT"))?;
+                report.password_verified |= verified;
+                report.engine = "rust-zip+sevenz-rust2".into();
+                return deliver_staged_files(&files, dest, req, depth, report, protected);
+            }
+            Err(error) if password.is_none() && error_code(&error) == "UNSUPPORTED_FORMAT" => {
+                // Only an unsupported decoder may fall back to 7z.exe. Never retry
+                // password or decryption failures through another engine.
+            }
+            Err(error) => return Err(error),
+        }
     }
     let engine = find_7zip().ok_or(ExtractError("ENGINE_MISSING"))?;
     let stage = staging_dir(req, dest, ".quickextract-7z-")?;
     let extraction_root = stage.path().join("extract");
     fs::create_dir_all(&extraction_root)?;
+    check_space(stage.path(), 0, true)?;
     let mut command = Command::new(&engine);
     command.arg("x").arg("-y").arg("-sccUTF-8");
     let mut output_arg = OsString::from("-o");
@@ -1382,8 +1430,11 @@ fn extract_7zip_archive(
     let stripped = stage.path().join("input.7z");
     let engine_input = if prefix > 0 {
         let mut source = File::open(src)?;
+        let bytes = source.metadata()?.len().saturating_sub(prefix as u64);
+        check_space(stage.path(), bytes, true)?;
         source.seek(SeekFrom::Start(prefix as u64))?;
-        std::io::copy(&mut source, &mut File::create(&stripped)?)?;
+        let mut target = File::create(&stripped).map_err(|error| write_error(error, true))?;
+        std::io::copy(&mut source, &mut target).map_err(|error| write_error(error, true))?;
         &stripped
     } else {
         src
@@ -1565,6 +1616,11 @@ fn extract_split_group(
     let stage = staging_dir(req, dest.parent().unwrap_or(dest), ".quickextract-split-")?;
     let restored_dir = stage.path().join("restored");
     fs::create_dir(&restored_dir)?;
+    let parts = split::source_paths(manifest)?;
+    let restore_len = parts.iter().try_fold(0u64, |sum, part| {
+        sum.checked_add(fs::metadata(part)?.len()).ok_or_else(|| anyhow::Error::new(ExtractError("RESOURCE_LIMIT")))
+    })?;
+    check_space(&restored_dir, restore_len, true)?;
     let archive = split::restore(manifest, &restored_dir)?;
     let extracted_dir = stage.path().join("extracted");
     let mut staged_report = Report {
@@ -1668,6 +1724,15 @@ fn extract_inner(req: &Request) -> Result<Report> {
             .filter_entry(|entry| {
                 if let Some(root) = skip_result_root.as_ref() {
                     if entry.path().starts_with(root) {
+                        return false;
+                    }
+                }
+                if entry.file_type().is_dir() {
+                    let name = entry.file_name().to_string_lossy();
+                    let legacy_stage = (name.starts_with(".qe-s-") || name.starts_with(".qe-c-"))
+                        && name.len() == 12 && name.as_bytes()[6..].iter().all(u8::is_ascii_alphanumeric);
+                    if name == ".quickextract-cache" || legacy_stage
+                        || req.temp_dir.as_ref().is_some_and(|temp| entry.path() == temp) {
                         return false;
                     }
                 }
@@ -2659,6 +2724,76 @@ mod tests {
             fs::read(temp.path().join("result/video/secret.txt")).unwrap(),
             b"secret payload"
         );
+    }
+
+    #[test]
+    fn reservation_reports_distinct_cache_and_output_errors() {
+        assert_eq!(error_code(&check_space_available(50, 40, 11, true).unwrap_err()), "CACHE_DISK_FULL");
+        assert_eq!(error_code(&check_space_available(50, 40, 11, false).unwrap_err()), "OUTPUT_DISK_FULL");
+        assert!(check_space_available(51, 40, 11, true).is_ok());
+        assert_eq!(error_code(&check_space_available(u64::MAX, u64::MAX, 1, false).unwrap_err()), "OUTPUT_DISK_FULL");
+    }
+
+    #[test]
+    fn managed_cache_is_skipped_but_user_task_folder_is_scanned() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("source");
+        let output = temp.path().join("output");
+        let user = input.join("task-资料");
+        let cache = input.join(".quickextract-cache/task-123");
+        fs::create_dir_all(&user).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        for path in [user.join("valid.zip"), cache.join("hidden.zip")] {
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            zip.start_file("hello.txt", SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"hello").unwrap();
+            zip.finish().unwrap();
+        }
+        let report = extract(&request(&input, &output)).unwrap();
+        assert_eq!(report.source_count, 1);
+        assert_eq!(report.outcome, "completed");
+        assert!(output.join("task-资料/valid/hello.txt").is_file());
+    }
+
+    #[test]
+    fn seven_zip_directory_headers_bind_each_stream_to_its_own_filename() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("sources");
+        fs::create_dir_all(&directory).unwrap();
+        let alpha = directory.join("alpha.jpg");
+        let beta = directory.join("beta.jpg");
+        let empty = directory.join("empty.jpg");
+        fs::write(&alpha, b"alpha different bytes").unwrap();
+        fs::write(&beta, b"beta bytes").unwrap();
+        fs::write(&empty, b"").unwrap();
+        let archive = temp.path().join("album.7z");
+        codec::create(&archive, "7z", "store", Some("secret"), true,
+            &[(directory.clone(), "album".into()),
+              (directory.clone(), "album/nested".into()),
+              (alpha, "album/alpha.jpg".into()),
+              (beta, "album/nested/beta.jpg".into()),
+              (empty, "album/nested/empty.jpg".into())]).unwrap();
+        let mut check_order = sevenz_rust2::ArchiveReader::open(&archive, sevenz_rust2::Password::new("secret")).unwrap();
+        assert!(check_order.archive().files[0].is_directory);
+        let mut decoded_order = Vec::new();
+        check_order.for_each_entries(|entry, _| {
+            decoded_order.push((entry.name.clone(), entry.is_directory));
+            Ok(true)
+        }).unwrap();
+        assert!(!decoded_order[0].1, "streamed files should precede no-stream directories");
+        for compact in [false, true] {
+            let output = temp.path().join(if compact { "compact" } else { "normal" });
+            let mut req = request(&archive, &output);
+            req.compact_dirs = compact;
+            req.password = Some("secret".into());
+            let report = extract(&req).unwrap();
+            assert_eq!(report.outcome, "completed", "{report:?}");
+            assert!(report.password_verified);
+            let prefix = if compact { "album" } else { "album/album" };
+            assert_eq!(fs::read(output.join(prefix).join("alpha.jpg")).unwrap(), b"alpha different bytes");
+            assert_eq!(fs::read(output.join(prefix).join("nested/beta.jpg")).unwrap(), b"beta bytes");
+            assert_eq!(fs::read(output.join(prefix).join("nested/empty.jpg")).unwrap(), b"");
+        }
     }
 
     #[test]
