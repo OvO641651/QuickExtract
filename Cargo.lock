@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-core"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-launcher"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "serde_json",
  "windows-sys",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "quickextract-worker"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "quickextract-core",

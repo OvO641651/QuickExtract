@@ -322,12 +322,13 @@ mod tests {
     fn volume_options_survive_flattened_extract_envelope() {
         let json = serde_json::json!({
             "id":"volume-test", "input":"upload", "output":"result",
-            "volume_enabled":false, "volume_cross_dirs":false
+            "volume_enabled":false, "volume_cross_dirs":false, "output_mode":"leaf_directory"
         });
         let Envelope::Extract { request, .. } = serde_json::from_value(json).unwrap() else {
             panic!("expected extract envelope");
         };
         assert!(!request.volume_enabled && !request.volume_cross_dirs);
+        assert_eq!(request.output_mode.as_deref(), Some("leaf_directory"));
         let json = serde_json::json!({"id":"volume-default", "input":"upload", "output":"result"});
         let Envelope::Extract { request, .. } = serde_json::from_value(json).unwrap() else {
             panic!("expected extract envelope");

@@ -14,6 +14,7 @@ export interface TaskConfig {
   media: 'all' | 'image' | 'video'; max_depth: number; max_files: number; max_bytes: number;
   nested_min_bytes: number; compact_dirs: boolean;
   create_result_folder: boolean; direct_output: boolean;
+  output_mode?: 'archive_name' | 'leaf_directory' | 'direct';
   temp_mode: 'auto' | 'output' | 'input' | 'app' | 'system' | 'custom'; temp_dir: string;
   reserve_system_gib: number; reserve_other_gib: number;
   volume_enabled?: boolean; volume_cross_dirs?: boolean; volume_dirs?: string[]; volume_files?: string[]; volume_preferred?: string[]; volume_queue_dirs?: string[]; volume_delete_confirmed?: boolean;
@@ -80,6 +81,14 @@ export function createBridge(mode: Mode) {
     cacheEmptyClean(ids: string[]): Promise<{ removed: number; errors: string[] }> {
       if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可清理本机空缓存'));
       return invoke('cache_empty_clean', { ids });
+    },
+    resultMarkerScan(root: string): Promise<CacheEmptyCandidate[]> {
+      if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可管理本机历史标记'));
+      return invoke('result_marker_scan', { root });
+    },
+    resultMarkerClean(ids: string[]): Promise<{ removed: number; errors: string[] }> {
+      if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可管理本机历史标记'));
+      return invoke('result_marker_clean', { ids });
     },
     cacheClean(ids: string[]): Promise<CacheCleanResult> {
       if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可清理本机缓存'));

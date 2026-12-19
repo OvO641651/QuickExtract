@@ -1,9 +1,9 @@
-# Build a portable 0.7.4 package from explicitly selected release files only.
+# Build a portable 0.7.5 package from explicitly selected release files only.
 [CmdletBinding()]
 param([string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'release\packages'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$version = '0.7.4'
+$version = '0.7.5'
 $desktop = Join-Path $root 'release\QuickExtract'
 $web = Join-Path $root 'release\Web'
 $allowed = [ordered]@{
@@ -55,11 +55,11 @@ try {
     }
     $readme = Join-Path $stage '使用说明.txt'
     @'
-QuickExtract 0.7.4 便携版
+QuickExtract 0.7.5 便携版
 
 双击 QuickExtract.exe 启动桌面版；双击 QuickExtract-Web.exe 启动本地 Web 版。
 请保持两个启动程序、runtime 目录、许可证及此说明处于同一个目录。
-多层压缩的物理分卷（.001、.002…）与 .qesplit.json 清单必须保持同目录；缺卷或清单无法自动校验并重组。逐层密码须按外层到内层提供；RAR/ZIP 原生分卷和此清单格式不同；加密的原生分卷尚不支持安全解压。
+多层压缩的物理分卷（.001、.002…）与 .qesplit.json 清单可在授权输入范围内跨子目录匹配；缺卷或清单无效时拒绝重组。逐层密码须按外层到内层提供；RAR/ZIP 原生分卷和此清单格式不同；加密的原生分卷尚不支持安全解压。
 安装或更新：先解压到独立目录，在普通权限 PowerShell 中从项目仓库运行 scripts/Install-PortablePackage.ps1 -PackageDirectory '<解压目录>'；默认安装到当前用户 LocalAppData\QuickExtract\App，亦可显式指定独立的 -InstallDirectory；可选 -CreateShortcuts 创建用户开始菜单快捷方式。先退出程序并备份资料，不要搬移低完整性 EXE、改动系统权限或从异常低完整性进程安装。
 安装程序不会覆盖 workspace、data、packages 中的个人内容；同名快捷方式也不会覆盖。
 第三方组件许可证详见 LICENSE-NOTICE.md 和 runtime 下 7zip 目录内的许可证。

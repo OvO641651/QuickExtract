@@ -46,6 +46,19 @@ pub struct EmptyPreview {
     candidates: Mutex<HashMap<String, EmptyCandidate>>,
 }
 
+struct MarkerCandidate {
+    ancestors: Vec<RootRecord>,
+    directory: RootRecord,
+    marker: PathBuf,
+    marker_identity: (u32, u64),
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub struct MarkerPreview {
+    candidates: Mutex<HashMap<String, MarkerCandidate>>,
+}
+
 fn directory_record(path: &Path) -> Result<RootRecord, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !directory(&meta) { return Err("缓存目录不是普通目录".into()); }
@@ -195,6 +208,78 @@ pub fn empty_clean(preview: &EmptyPreview, ids: &[String]) -> Result<Value, Stri
             errors.push(format!("{id}: 目录已变化，拒绝删除")); continue;
         }
         match fs::remove_dir(&candidate.target.path) {
+            Ok(()) => removed += 1,
+            Err(error) => errors.push(format!("{id}: {error}")),
+        }
+    }
+    Ok(json!({"removed":removed,"errors":errors}))
+}
+
+pub fn result_marker_scan(preview: &MarkerPreview, root: &str) -> Result<Value, String> {
+    let _guard = CACHE_OPERATION.lock().map_err(|_| "缓存并发锁不可用")?;
+    let root = checked_directory(Path::new(root), false)?;
+    if root.parent().is_none() || root.components().count() <= 2 {
+        return Err("不能扫描磁盘根目录".into());
+    }
+    let mut entries = preview.candidates.lock().map_err(|_| "标记预览暂时不可用")?;
+    entries.clear();
+    let mut result = Vec::new();
+    let mut pending = vec![(root.clone(), 0usize)];
+    let mut scanned = 0usize;
+    while let Some((path, depth)) = pending.pop() {
+        scanned += 1;
+        if scanned > MAX_SCAN_DIRS || depth > 64 { return Err("历史标记目录数量过多".into()); }
+        if result.len() >= MAX_EMPTY_RESULTS { return Err("历史标记目录数量过多".into()); }
+        let path = checked_directory(&path, false)?;
+        for entry in fs::read_dir(&path).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+            if directory(&metadata) { pending.push((entry.path(), depth + 1)); }
+        }
+        let marker = path.join(".quickextract-result");
+        let Ok(meta) = fs::symlink_metadata(&marker) else { continue; };
+        if !regular(&meta) || meta.len() != 0 { continue; }
+        let directory = directory_record(&path)?;
+        let marker_identity = identity(&marker)?;
+        let mut ancestors = Vec::new();
+        let mut current = path.parent();
+        while let Some(parent) = current {
+            if !parent.starts_with(&root) { break; }
+            ancestors.push(directory_record(parent)?);
+            if parent == root { break; }
+            current = parent.parent();
+        }
+        let id = format!("marker-{}", random_hex()?);
+        entries.insert(id.clone(), MarkerCandidate { ancestors, directory, marker, marker_identity, expires: Instant::now() + EMPTY_PREVIEW_TTL });
+        result.push(json!({"id":id,"path":path}));
+    }
+    Ok(Value::Array(result))
+}
+
+pub fn result_marker_clean(preview: &MarkerPreview, ids: &[String], index: &Path) -> Result<Value, String> {
+    let _guard = CACHE_OPERATION.lock().map_err(|_| "缓存并发锁不可用")?;
+    let index = checked_directory(index, true)?;
+    let mut candidates = preview.candidates.lock().map_err(|_| "标记预览暂时不可用")?;
+    let mut removed = 0;
+    let mut errors = Vec::new();
+    for id in ids {
+        let Some(item) = candidates.remove(id) else { errors.push(format!("{id}: 预览无效")); continue; };
+        if item.expires <= Instant::now() || item.ancestors.iter().rev().try_for_each(matches_directory).is_err()
+            || matches_directory(&item.directory).is_err() {
+            errors.push(format!("{id}: 预览已失效")); continue;
+        }
+        let valid = fs::symlink_metadata(&item.marker).is_ok_and(|meta| regular(&meta) && meta.len() == 0)
+            && identity(&item.marker).ok() == Some(item.marker_identity);
+        if !valid { errors.push(format!("{id}: 标记已变化")); continue; }
+        if let Err(error) = quickextract_core::migrate_legacy_result(&item.directory.path, &index) {
+            errors.push(format!("{id}: 索引失败，标记保留：{error}")); continue;
+        }
+        if matches_directory(&item.directory).is_err()
+            || !fs::symlink_metadata(&item.marker).is_ok_and(|meta| regular(&meta) && meta.len() == 0)
+            || identity(&item.marker).ok() != Some(item.marker_identity) {
+            errors.push(format!("{id}: 标记在索引后变化，拒绝清理")); continue;
+        }
+        match fs::remove_file(&item.marker) {
             Ok(()) => removed += 1,
             Err(error) => errors.push(format!("{id}: {error}")),
         }
@@ -711,6 +796,39 @@ mod tests {
         let root = std::env::temp_dir().join(format!("qe-cache-test-{}", random_hex().unwrap()));
         fs::create_dir(&root).unwrap(); root
     }
+    #[test]
+    fn marker_preview_is_read_only_and_confirmation_preserves_contents() {
+        let sandbox = sandbox();
+        let root = sandbox.join("input");
+        let index = sandbox.join("private");
+        let result = root.join("解压结果");
+        fs::create_dir_all(&result).unwrap();
+        let marker = result.join(".quickextract-result");
+        fs::write(&marker, []).unwrap();
+        fs::write(result.join("keep.txt"), b"untouched").unwrap();
+        let preview = MarkerPreview::default();
+        let rows = result_marker_scan(&preview, root.to_str().unwrap()).unwrap();
+        let id = rows[0]["id"].as_str().unwrap().to_owned();
+        assert!(!index.exists());
+        assert!(marker.exists());
+        // Cancelling means not invoking clean: the scan leaves both files unchanged.
+        let again = result_marker_scan(&preview, root.to_str().unwrap()).unwrap();
+        assert_eq!(result_marker_clean(&preview, &[id], &index).unwrap()["removed"], 0);
+        let token = again[0]["id"].as_str().unwrap().to_owned();
+        fs::write(&marker, b"changed").unwrap();
+        assert_eq!(result_marker_clean(&preview, &[token], &index).unwrap()["removed"], 0);
+        assert!(marker.exists());
+        fs::write(&marker, []).unwrap();
+        let confirmed = result_marker_scan(&preview, root.to_str().unwrap()).unwrap();
+        let token = confirmed[0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read_dir(&index).unwrap().count(), 0);
+        assert_eq!(result_marker_clean(&preview, &[token], &index).unwrap()["removed"], 1);
+        assert!(!marker.exists());
+        assert_eq!(fs::read(result.join("keep.txt")).unwrap(), b"untouched");
+        assert!(fs::read_dir(&index).unwrap().next().is_some());
+        fs::remove_dir_all(sandbox).unwrap();
+    }
+
     #[test]
     fn owned_root_is_removed_only_after_last_lease_finishes() {
         let parent = sandbox(); let base = parent.join("base"); let index = parent.join("index");

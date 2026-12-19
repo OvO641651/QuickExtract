@@ -31,9 +31,51 @@ fn magic(path: &Path) -> Kind {
     else { Kind::Unknown }
 }
 
+pub(crate) fn logical_name(name: &str) -> String {
+    let mut name = name.to_owned();
+    // Trim only a known post-extension annotation; never rewrite a physical path.
+    for suffix in ["删除", "去掉", "删"] {
+        if let Some(prefix) = name.strip_suffix(suffix) {
+            if prefix.rsplit_once('.').is_some_and(|(_, ext)|
+                ext.eq_ignore_ascii_case("rar") || ext.eq_ignore_ascii_case("zip")
+                    || ext.eq_ignore_ascii_case("7z") || ext.eq_ignore_ascii_case("qesplit.json")
+                    || ext.bytes().all(|byte| byte.is_ascii_digit()) && (3..=4).contains(&ext.len())
+                    || ["jpg", "jpeg", "png", "mp4"].contains(&ext.to_ascii_lowercase().as_str())) {
+                name = prefix.to_owned();
+                break;
+            }
+        }
+    }
+    for ext in ["jpg", "jpeg", "png", "mp4"] {
+        let lowercase = name.to_ascii_lowercase();
+        if let Some(base) = lowercase.strip_suffix(&format!(".{ext}")) {
+            if base.rsplit_once('.').is_some_and(|(stem, number)|
+                (3..=4).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit())
+                    && [".zip", ".7z", ".rar"].iter().any(|suffix| stem.ends_with(suffix))) {
+                name.truncate(base.len());
+                break;
+            }
+        }
+    }
+    name
+}
+
 fn parse(index: usize, physical: &Path, logical: &Path) -> Option<Entry> {
     let original = logical.file_name()?.to_str()?;
-    let name = original.to_ascii_lowercase();
+    let normalized = logical_name(original);
+    let mut name = normalized.to_ascii_lowercase();
+    // Media-extension disguises are accepted only for strongly named archive
+    // parts. A generic picture.001.jpg remains an ordinary image.
+    for ext in ["jpg", "jpeg", "png", "mp4"] {
+        if let Some(base) = name.strip_suffix(&format!(".{ext}")) {
+            if base.rsplit_once('.').is_some_and(|(stem, number)|
+                (3..=4).contains(&number.len()) && number.bytes().all(|c| c.is_ascii_digit())
+                    && [".zip", ".7z", ".rar"].iter().any(|suffix| stem.ends_with(suffix))) {
+                name = base.to_owned();
+                break;
+            }
+        }
+    }
     let (archive, role, kind) = if let Some(base) = name.strip_suffix(".qesplit.json") {
         if base.is_empty() { return None; }
         (base.to_owned(), Role::Manifest, Kind::Unknown)
@@ -144,7 +186,8 @@ pub(crate) fn plan(files: &[(PathBuf, PathBuf)], cross: bool, preferred_paths: &
         // A present but invalid manifest is a hard failure; never fall back to filename heuristics.
         for &m in &manifests {
             if used.contains(&entries[m].index) { continue; }
-            let data = match split::load_logical_manifest(&entries[m].physical, &entries[m].logical) {
+            let normalized_manifest = entries[m].logical.with_file_name(logical_name(entries[m].logical.file_name().and_then(|name| name.to_str()).unwrap_or_default()));
+            let data = match split::load_logical_manifest(&entries[m].physical, &normalized_manifest) {
                 Ok(data) => data,
                 Err(err) => {
                     let code = "SPLIT_MANIFEST_INVALID";
@@ -160,7 +203,7 @@ pub(crate) fn plan(files: &[(PathBuf, PathBuf)], cross: bool, preferred_paths: &
             let mut conflict = None;
             for part in &data.parts {
                 let candidates: Vec<_> = entries.iter().enumerate().filter(|(_, e)| {
-                    e.logical.file_name().and_then(|x| x.to_str()) == Some(part.name.as_str())
+                    e.logical.file_name().and_then(|x| x.to_str()).map(logical_name).as_deref() == Some(part.name.as_str())
                         && !used.contains(&e.index)
                 }).map(|(i, _)| i).collect();
                 let mut matching = Vec::new();

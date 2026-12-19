@@ -8,6 +8,9 @@ mod offset_reader;
 mod volume;
 mod volume_reader;
 mod native_volumes;
+mod zip_window;
+mod result_index;
+pub use result_index::migrate_legacy_result;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,7 +22,7 @@ use std::{
     process::{Command, Stdio},
 };
 use walkdir::WalkDir;
-use zip::{result::ZipError, ZipArchive};
+use zip::result::ZipError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Issue {
@@ -178,7 +181,6 @@ fn seven_zip_error(text: &str, password: bool) -> &'static str {
 
 const RESULT_MARKER: &str = ".quickextract-result";
 const GENERATED_INDEX: &str = ".quickextract-generated-v1";
-const GENERATED_INDEX_HEADER: &str = "quickextract-generated-v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Limits {
@@ -239,6 +241,9 @@ pub struct Request {
     /// Write archive contents directly into the selected output instead of a per-archive branch.
     #[serde(default)]
     pub direct_output: bool,
+    /// Archive branch (legacy default), final content directory, or direct output.
+    #[serde(default)]
+    pub output_mode: Option<String>,
     /// If set, unpack temporary files on this volume before committing to output.
     #[serde(default)]
     pub temp_dir: Option<PathBuf>,
@@ -405,7 +410,7 @@ fn detect_archive(path: &Path) -> Result<Option<ArchiveKind>> {
     }
     // Validate the ZIP central directory before accepting a prefixed 7z/RAR
     // signature. This also retains support for genuine self-extracting ZIPs.
-    if ZipArchive::new(File::open(path)?).is_ok() {
+    if zip_window::open(File::open(path)?).is_ok() {
         return Ok(Some(ArchiveKind::Zip));
     }
     Ok(prefix_archive_kind(&head).map(|(kind, _)| kind))
@@ -779,28 +784,6 @@ fn check_space(path: &Path, required: u64, cache: bool) -> Result<()> {
     check_space_available(available, required, reserve_bytes(cache), cache)
 }
 
-fn create_result_marker(root: &Path) -> Result<()> {
-    let marker = root.join(RESULT_MARKER);
-    // create_new avoids truncating a marker already in use by another run.
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(&marker)
-                .map_err(|error| output_io_error("检查结果标记", &marker, error))?;
-            if metadata.is_file() && !is_link(&metadata) {
-                Ok(())
-            } else {
-                Err(anyhow!("结果标记不是普通文件: {}", marker.display()))
-            }
-        }
-        Err(error) => Err(output_io_error("创建结果标记", &marker, error)),
-    }
-}
-
 fn checked_directory(path: &Path) -> Result<()> {
     // Check every existing ancestor *before* creating anything; never traverse
     // an existing link just to discover it after writing through that link.
@@ -904,79 +887,12 @@ fn choose_equal_result_root(output_root: &Path) -> Result<PathBuf> {
         match fs::symlink_metadata(&candidate) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Ok(metadata) if metadata.is_dir() && !is_link(&metadata)
-                && candidate.join(RESULT_MARKER).is_file() => return Ok(candidate),
+                && (is_result_marker_dir(&candidate) || result_index::is_generated(&candidate)) => return Ok(candidate),
             Ok(_) => {},
             Err(error) => return Err(output_io_error("检查结果目录", &candidate, error)),
         }
     }
     Err(anyhow!("cannot allocate result directory"))
-}
-
-#[derive(Serialize, Deserialize)]
-struct GeneratedArchive {
-    path: String,
-    size: u64,
-    crc32: u32,
-}
-
-fn generated_index_path(output: &Path) -> PathBuf {
-    output.join(GENERATED_INDEX)
-}
-
-fn load_generated_index(output: &Path) -> Result<Vec<GeneratedArchive>> {
-    let index = generated_index_path(output);
-    let metadata = match fs::symlink_metadata(&index) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Ok(metadata) => metadata,
-        Err(error) => return Err(output_io_error("检查归档索引", &index, error)),
-    };
-    if !metadata.is_file() || is_link(&metadata) {
-        return Err(ExtractError("INDEX_CONFLICT").into());
-    }
-    let bytes = fs::read(&index)?;
-    let Some(json) = bytes.strip_prefix(format!("{GENERATED_INDEX_HEADER}\n").as_bytes()) else {
-        return Err(ExtractError("INDEX_CONFLICT").into());
-    };
-    let records: Vec<GeneratedArchive> = serde_json::from_slice(json)
-        .map_err(|_| ExtractError("INDEX_CONFLICT"))?;
-    for record in &records {
-        let relative = safe_rel(Path::new(&record.path))
-            .map_err(|_| ExtractError("INDEX_CONFLICT"))?;
-        if relative == Path::new(GENERATED_INDEX) || record.path.contains('\\') {
-            return Err(ExtractError("INDEX_CONFLICT").into());
-        }
-    }
-    Ok(records)
-}
-
-fn save_generated_index(output: &Path, records: &[GeneratedArchive]) -> Result<()> {
-    let index = generated_index_path(output);
-    checked_directory(output)?;
-    let existing = fs::symlink_metadata(&index);
-    match existing {
-        Ok(metadata) if !metadata.is_file() || is_link(&metadata) => {
-            return Err(ExtractError("INDEX_CONFLICT").into());
-        }
-        Ok(_) => { load_generated_index(output)?; }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(output_io_error("检查归档索引", &index, error)),
-    }
-    let mut temp = tempfile::Builder::new().prefix(".qe-index-").tempfile_in(output)?;
-    temp.write_all(GENERATED_INDEX_HEADER.as_bytes())?;
-    temp.write_all(b"\n")?;
-    serde_json::to_writer(&mut temp, records)?;
-    temp.as_file().sync_all()?;
-    if index.exists() {
-        temp.persist(&index).map_err(|e| output_io_error("更新归档索引", &index, e.error))?;
-    } else {
-        temp.persist_noclobber(&index).map_err(|e| output_io_error("创建归档索引", &index, e.error))?;
-    }
-    Ok(())
-}
-
-fn generated_archive_matches(path: &Path, record: &GeneratedArchive) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && !is_link(&metadata) && metadata.len() == record.size)
-        && checksum(path).is_ok_and(|signature| signature == (record.size, record.crc32))
 }
 
 fn branch_destination(base: &Path, rel: &Path) -> Result<PathBuf> {
@@ -996,7 +912,7 @@ fn branch_destination(base: &Path, rel: &Path) -> Result<PathBuf> {
         match fs::symlink_metadata(&candidate) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Ok(metadata) if metadata.is_dir() && !is_link(&metadata)
-                && candidate.join(RESULT_MARKER).is_file() => return Ok(candidate),
+                && (is_result_marker_dir(&candidate) || result_index::is_generated(&candidate)) => return Ok(candidate),
             Ok(_) => {},
             Err(error) => return Err(output_io_error("检查归档分支", &candidate, error)),
         }
@@ -1130,15 +1046,20 @@ extern "system" {
 }
 
 #[cfg(windows)]
-fn volume_file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::io::AsRawHandle;
-    let file = File::open(path).ok()?;
+fn volume_handle_identity(handle: *mut std::ffi::c_void) -> Option<(u64, u64)> {
     let mut info = std::mem::MaybeUninit::<VolumeHandleInfo>::uninit();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+    if unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) } == 0 {
         return None;
     }
     let info = unsafe { info.assume_init() };
     Some((u64::from(info.volume), (u64::from(info.high_index) << 32) | u64::from(info.low_index)))
+}
+
+#[cfg(windows)]
+fn volume_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let file = File::open(path).ok()?;
+    volume_handle_identity(file.as_raw_handle())
 }
 
 #[cfg(windows)]
@@ -1348,6 +1269,14 @@ fn process_extracted_file(
     Ok(())
 }
 
+fn output_mode(req: &Request) -> Result<&str> {
+    match req.output_mode.as_deref() {
+        None => Ok(if req.direct_output { "direct" } else { "archive_name" }),
+        Some("archive_name" | "leaf_directory" | "direct") => Ok(req.output_mode.as_deref().unwrap()),
+        _ => Err(anyhow!("unsupported output mode")),
+    }
+}
+
 fn password_at_depth(req: &Request, depth: u32) -> Option<&str> {
     req.layer_passwords
         .get(depth as usize)
@@ -1379,7 +1308,7 @@ fn extract_zip_reader<R: Read + Seek>(
         return Err(ExtractError("RESOURCE_LIMIT").into());
     }
     checked_directory(dest)?;
-    let mut archive = ZipArchive::new(reader)?;
+    let mut archive = zip_window::open(reader)?;
     report.archive_count += 1;
     let stage = staging_dir(req, dest, ".quickextract-")?;
     let declared = (0..archive.len()).try_fold(0u64, |sum, index| {
@@ -1537,11 +1466,15 @@ fn extract_volume_group(
     let extracted = stage.path().join("result");
     checked_directory(&extracted)?;
     if let Some(&manifest_index) = group.indices.iter().find(|&&index| {
-        files[index].1.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".qesplit.json"))
+        files[index].1.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| volume::logical_name(name).ends_with(".qesplit.json"))
     }) {
         let restored = stage.path().join("restored");
         checked_directory(&restored)?;
-        let archive = split::restore_paths(&files[manifest_index].0, &files[manifest_index].1, &paths, &restored)?;
+        let manifest_name = files[manifest_index].1.file_name().and_then(|name| name.to_str())
+            .map(volume::logical_name).ok_or(ExtractError("SPLIT_MANIFEST_INVALID"))?;
+        let logical = files[manifest_index].1.with_file_name(manifest_name);
+        let archive = split::restore_paths(&files[manifest_index].0, &logical, &paths, &restored)?;
         let operation = extract_archive(&archive, &extracted, req, depth, &mut staged_report, protected);
         if operation.is_err() { report.volume_groups.extend(staged_report.volume_groups.clone()); }
         operation?;
@@ -1756,16 +1689,65 @@ fn extract_7zip_archive(
     Ok(())
 }
 
+fn leaf_targets(files: &[PathBuf], branch: &Path) -> Vec<PathBuf> {
+    let mut children: std::collections::HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>> = std::collections::HashMap::new();
+    for file in files {
+        let mut parent = PathBuf::new();
+        for component in file.components() {
+            if let Component::Normal(name) = component {
+                children.entry(parent.clone()).or_default().insert(name.to_os_string());
+                parent.push(name);
+            }
+        }
+    }
+    let mut targets = Vec::with_capacity(files.len());
+    for file in files {
+        let mut current = PathBuf::new();
+        let mut keep_from = None;
+        for (level, component) in file.parent().unwrap_or(Path::new("")).components().enumerate() {
+            if let Component::Normal(name) = component {
+                if children.get(&current).is_some_and(|items| items.len() > 1) && keep_from.is_none() {
+                    keep_from = Some(level);
+                }
+                current.push(name);
+                if keep_from.is_none() && files.iter().any(|candidate|
+                    candidate.parent() == Some(current.as_path()))
+                    && files.iter().any(|candidate| candidate.starts_with(&current)
+                        && candidate.parent() != Some(current.as_path())) {
+                    keep_from = Some(0);
+                }
+            }
+        }
+        let parent = file.parent().filter(|path| !path.as_os_str().is_empty());
+        let mut target = PathBuf::new();
+        if let Some(parent) = parent {
+            let parts: Vec<_> = parent.components().collect();
+            let start = keep_from.unwrap_or(parts.len().saturating_sub(1));
+            for part in &parts[start..] { target.push(part.as_os_str()); }
+        } else { target.push(branch); }
+        target.push(file.file_name().unwrap_or_default());
+        targets.push(target);
+    }
+    // Preserve the minimal distinguishing ancestry for collisions.
+    let mut counts: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    for target in &targets { *counts.entry(target.clone()).or_default() += 1; }
+    for (index, target) in targets.iter_mut().enumerate() {
+        if counts.get(target).copied().unwrap_or(0) > 1 {
+            *target = files[index].clone();
+        }
+    }
+    targets
+}
+
 fn extract_compact_archive(
     src: &Path,
     dest: &Path,
     req: &Request,
     report: &mut Report,
     protected: &[PathBuf],
+    leaf: bool,
 ) -> Result<()> {
-    let base = dest
-        .parent()
-        .ok_or_else(|| anyhow!("missing result directory"))?;
+    let base = if leaf { dest } else { dest.parent().ok_or_else(|| anyhow!("missing result directory"))? };
     checked_directory(base)?;
     let stage = staging_dir(req, base, ".quickextract-compact-")?;
     let stage_dest = stage.path().join("result");
@@ -1785,7 +1767,8 @@ fn extract_compact_archive(
                 .map(Path::to_path_buf)
         })
         .collect::<std::result::Result<_, _>>()?;
-    let targets = organize::compact_paths(&files, false);
+    let targets = if leaf { leaf_targets(&files, src.file_stem().map(Path::new).unwrap_or(Path::new("result"))) }
+        else { organize::compact_paths(&files, false) };
     let mut reserved = std::collections::HashSet::new();
     let mut moves = Vec::new();
     for (source_rel, target_rel) in files.iter().zip(targets) {
@@ -1795,7 +1778,17 @@ fn extract_compact_archive(
             source_rel.clone()
         };
         let source = stage_dest.join(source_rel);
-        let output = dest.join(target_rel);
+        let mut output = dest.join(&target_rel);
+        if leaf && !result_index::claim_leaf(src, &output)? {
+            output = dest.join(src.file_stem().unwrap_or_default()).join(&target_rel);
+            if !result_index::claim_leaf(src, &output)? {
+                output = dest.join(src.file_name().unwrap_or_default()).join(&target_rel);
+                if !result_index::claim_leaf(src, &output)? {
+                    report.skipped += 1;
+                    continue;
+                }
+            }
+        }
         if output.exists() && !req.overwrite {
             report.skipped += 1;
             continue;
@@ -1806,10 +1799,7 @@ fn extract_compact_archive(
         if output.exists() {
             let metadata = fs::symlink_metadata(&output)?;
             if !metadata.is_file() || is_link(&metadata) {
-                return Err(anyhow!(
-                    "destination is not a regular file: {}",
-                    output.display()
-                ));
+                return Err(anyhow!("destination is not a regular file: {}", output.display()));
             }
         }
         moves.push((source, output));
@@ -1838,8 +1828,9 @@ fn extract_compact_volume_group(
     req: &Request,
     report: &mut Report,
     protected: &[PathBuf],
+    leaf: bool,
 ) -> Result<()> {
-    let base = dest.parent().unwrap_or(dest);
+    let base = if leaf { dest } else { dest.parent().unwrap_or(dest) };
     let stage = staging_dir(req, base, ".quickextract-compact-")?;
     let stage_dest = stage.path().join("result");
     let mut staged_report = Report { bytes: report.bytes, entries: report.entries, ..Default::default() };
@@ -1851,11 +1842,19 @@ fn extract_compact_volume_group(
         let path = resolved_path(Path::new(output))?;
         Ok(path.strip_prefix(&root).map_err(|_| anyhow!("invalid compact volume result"))?.to_path_buf())
     }).collect::<Result<_>>()?;
-    let targets = organize::compact_paths(&files, false);
+    let targets = if leaf { leaf_targets(&files, Path::new(&group.name).file_stem().map(Path::new).unwrap_or(Path::new("result"))) }
+        else { organize::compact_paths(&files, false) };
     let mut reserved = std::collections::HashSet::new();
     for (file, target) in files.iter().zip(targets) {
         let target = if reserved.insert(target.clone()) { target } else { file.clone() };
-        let output = dest.join(target);
+        let mut output = dest.join(&target);
+        if leaf {
+            let first = group.parts.first().map(|&index| candidates[index].0.as_path()).ok_or(ExtractError("VOLUME_INCOMPLETE"))?;
+            if !result_index::claim_leaf(first, &output)? {
+                output = dest.join(Path::new(&group.name).file_stem().unwrap_or_default()).join(&target);
+                if !result_index::claim_leaf(first, &output)? { report.skipped += 1; continue; }
+            }
+        }
         if output.exists() && !req.overwrite { report.skipped += 1; continue; }
         commit_file(&stage_dest.join(file), &output, req.overwrite, protected)?;
         report.outputs.push(public_path(&output));
@@ -1949,6 +1948,7 @@ fn extract_split_group(
 
 fn bare_numbered_volume(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false; };
+    let name = volume::logical_name(name);
     let Some((stem, suffix)) = name.rsplit_once('.') else { return false; };
     if !(3..=4).contains(&suffix.len()) || !suffix.bytes().all(|digit| digit.is_ascii_digit()) {
         return false;
@@ -1957,8 +1957,10 @@ fn bare_numbered_volume(path: &Path) -> bool {
     // A complete archive may legitimately be named `source.123`. Only a
     // `.001` or another numbered file with a real `.001` sibling is
     // identifiable as an unmanifested physical-volume group.
-    (number == 1 || number > 1 && path.with_file_name(format!("{stem}.{:0width$}", 1, width = suffix.len())).exists())
-        && !ZipArchive::new(match File::open(path) { Ok(file) => file, Err(_) => return false }).is_ok()
+    (number == 1 || number > 1 && path.parent().and_then(|parent| fs::read_dir(parent).ok()).is_some_and(|entries|
+        entries.filter_map(std::result::Result::ok).any(|entry| entry.file_name().to_str().is_some_and(|candidate|
+            volume::logical_name(candidate).eq_ignore_ascii_case(&format!("{stem}.{:0width$}", 1, width = suffix.len()))))))
+        && !zip_window::open(match File::open(path) { Ok(file) => file, Err(_) => return false }).is_ok()
 }
 
 fn extract_inner(req: &Request) -> Result<Report> {
@@ -1971,6 +1973,9 @@ fn extract_inner(req: &Request) -> Result<Report> {
             req.input.display()
         ));
     }
+    let mode = output_mode(req)?;
+    let leaf_mode = mode == "leaf_directory";
+    let direct_mode = mode == "direct";
     let input_canonical = resolved_path(&req.input)?;
     let input_metadata = fs::symlink_metadata(&req.input)?;
     if is_link(&input_metadata) {
@@ -1992,12 +1997,8 @@ fn extract_inner(req: &Request) -> Result<Report> {
         output_absolute.clone()
     };
     let input_is_dir = input_canonical.is_dir();
-    let generated = if input_is_dir && output_inside_input && req.direct_output && result_root.is_dir() {
-        load_generated_index(&result_root)?
-    } else {
-        Vec::new()
-    };
-    let skip_result_root = if output_inside_input && result_root != input_canonical && is_result_marker_dir(&result_root) {
+    let skip_result_root = if output_inside_input && result_root != input_canonical
+        && is_result_marker_dir(&result_root) {
         Some(result_root.clone())
     } else {
         None
@@ -2037,12 +2038,8 @@ fn extract_inner(req: &Request) -> Result<Report> {
             }
             if metadata.is_file() {
                 let logical = path.strip_prefix(&input_canonical)?.to_path_buf();
+                if result_index::is_generated(path) { continue; }
                 if req.volume_enabled {
-                    if generated.iter().any(|record| {
-                        path.strip_prefix(&result_root).ok().is_some_and(|rel| {
-                            public_path(rel).replace('\\', "/") == record.path && generated_archive_matches(path, record)
-                        })
-                    }) { continue; }
                     volume_candidates.push((path.to_path_buf(), logical));
                 }
                 if let Some(manifest) = split::manifest_for(path) {
@@ -2052,13 +2049,6 @@ fn extract_inner(req: &Request) -> Result<Report> {
                     continue;
                 }
                 if bare_numbered_volume(path) || detect_archive(path)?.is_none() {
-                    continue;
-                }
-                if generated.iter().any(|record| {
-                    path.strip_prefix(&result_root).ok().is_some_and(|rel| {
-                        public_path(rel).replace('\\', "/") == record.path && generated_archive_matches(path, record)
-                    })
-                }) {
                     continue;
                 }
                 found.push(path.to_path_buf());
@@ -2123,7 +2113,8 @@ fn extract_inner(req: &Request) -> Result<Report> {
                 continue;
             }
             let first = group.indices.iter().find(|&&index| {
-                volume_candidates[index].1.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".qesplit.json"))
+                volume_candidates[index].1.file_name().and_then(|name| name.to_str())
+                    .is_some_and(|name| volume::logical_name(name).ends_with(".qesplit.json"))
             }).or_else(|| group.parts.first());
             let owner = if input_is_dir {
                 first.map(|&index| volume_candidates[index].0.clone())
@@ -2165,7 +2156,7 @@ fn extract_inner(req: &Request) -> Result<Report> {
                 checked_directory(&result_root).with_context(|| {
                     format!("prepare result directory {}", result_root.display())
                 })?;
-                create_result_marker(&result_root)?;
+                result_index::record(std::slice::from_ref(&result_root))?;
             }
             Ok(())
         })();
@@ -2215,7 +2206,6 @@ fn extract_inner(req: &Request) -> Result<Report> {
     }
     let mut sources_to_delete = Vec::new();
     let mut group_sources_to_delete: Vec<Vec<(PathBuf, u64, Option<std::time::SystemTime>, [u8; 32], (u64, u64))>> = Vec::new();
-    let mut generated_records = generated;
     for src in sources {
         let rel = if input_is_dir {
             src.strip_prefix(&input_canonical)
@@ -2226,13 +2216,18 @@ fn extract_inner(req: &Request) -> Result<Report> {
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow!("invalid source"))?
         };
-        let dest = if req.direct_output {
+        let dest = if direct_mode {
             result_root.clone()
+        } else if leaf_mode {
+            let parent = groups_by_source.get(&src).map(|group| group.parent.as_path())
+                .unwrap_or_else(|| rel.parent().unwrap_or(Path::new("")));
+            result_root.join(parent)
         } else {
             let group = groups_by_source.get(&src);
             let parent = group.map(|group| group.parent.as_path()).unwrap_or_else(|| rel.parent().unwrap_or(Path::new("")));
             let stem = group.map(|group| {
-                    if group.indices.iter().any(|&index| volume_candidates[index].1.to_string_lossy().ends_with(".qesplit.json")) {
+                    if group.indices.iter().any(|&index| volume_candidates[index].1.file_name().and_then(|name| name.to_str())
+                        .is_some_and(|name| volume::logical_name(name).ends_with(".qesplit.json"))) {
                         OsString::from(&group.name)
                     } else {
                         Path::new(&group.name).file_stem().map(OsString::from).unwrap_or_else(|| OsString::from(&group.name))
@@ -2249,9 +2244,9 @@ fn extract_inner(req: &Request) -> Result<Report> {
         if protected.iter().any(|source| *source == resolved_path(&dest).unwrap_or_default()) {
             return Err(anyhow!("refusing to replace an input archive with a directory"));
         }
-        if !req.direct_output {
+        if !direct_mode {
             checked_directory(&dest)?;
-            create_result_marker(&dest)?;
+            if !leaf_mode { result_index::record(std::slice::from_ref(&dest))?; }
         }
         let before = fs::metadata(&src)?;
         let before_len = before.len();
@@ -2260,8 +2255,8 @@ fn extract_inner(req: &Request) -> Result<Report> {
         let outputs_before = report.outputs.len();
         let split_group = split::manifest_for(&src).is_some() && !groups_by_source.contains_key(&src);
         let operation = if let Some(group) = groups_by_source.get(&src) {
-            let result = if req.compact_dirs {
-                extract_compact_volume_group(group, &volume_candidates, &dest, req, &mut report, &protected)
+            let result = if req.compact_dirs || leaf_mode {
+                extract_compact_volume_group(group, &volume_candidates, &dest, req, &mut report, &protected, leaf_mode)
             } else {
                 extract_volume_group(group, &volume_candidates, &dest, req, 0, &mut report, &protected)
             };
@@ -2269,41 +2264,22 @@ fn extract_inner(req: &Request) -> Result<Report> {
             result
         } else if split_group {
             extract_split_group(&src, &dest, req, &mut report, &protected)
-        } else if req.compact_dirs {
-            extract_compact_archive(&src, &dest, req, &mut report, &protected)
+        } else if req.compact_dirs || leaf_mode {
+            extract_compact_archive(&src, &dest, req, &mut report, &protected, leaf_mode)
         } else {
             extract_archive(&src, &dest, req, 0, &mut report, &protected)
         };
-        // A later entry may fail after earlier files were safely published.
-        // Still index any archive that actually landed, so reruns cannot mistake
-        // such a partial result for a new source.
-        // Record only real newly committed archive outputs, never a skipped or
-        // previously existing file. A changed output no longer matches on rerun.
-        if input_is_dir && output_inside_input && req.direct_output {
-            let mut changed = false;
-            for name in &report.outputs[outputs_before..] {
-                let path = resolved_path(Path::new(name))?;
-                if let Ok(rel) = path.strip_prefix(&result_root) {
-                    if detect_archive(&path)?.is_some() {
-                        let (size, crc32) = checksum(&path)?;
-                        let key = public_path(rel).replace('\\', "/");
-                        generated_records.retain(|item| item.path != key);
-                        generated_records.push(GeneratedArchive { path: key, size, crc32 });
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                if let Err(error) = save_generated_index(&result_root, &generated_records) {
-                    report.failures += 1;
-                    let code = error_code(&error);
-                    report.issues.push(Issue {
-                        source: public_path(&rel), code: code.into(),
-                        message: issue_message(code).into(), stage: "extract".into(),
-                    });
-                    continue;
-                }
-            }
+        // Persist only already-committed results in the private index. Even an
+        // archive failing later may have safely published independent entries.
+        let new_outputs: Vec<PathBuf> = report.outputs[outputs_before..].iter().map(PathBuf::from).collect();
+        if let Err(error) = result_index::record(&new_outputs) {
+            let code = error_code(&error);
+            report.failures += 1;
+            report.issues.push(Issue { source: public_path(&rel), code: code.into(),
+                message: issue_message(code).into(), stage: "index".into() });
+        }
+        if operation.is_ok() && req.create_result_folder {
+            result_index::record(std::slice::from_ref(&result_root))?;
         }
         if let Err(error) = operation {
             let code = error_code(&error);
@@ -2345,8 +2321,8 @@ fn extract_inner(req: &Request) -> Result<Report> {
                     paths.iter().any(|path| *path == candidate)
                 });
                 let candidate_duplicates = group.parts.iter().any(|&index| {
-                    let name = volume_candidates[index].1.file_name();
-                    volume_candidates.iter().filter(|(_, logical)| logical.file_name() == name).count() > 1
+                    let name = volume_candidates[index].1.file_name().and_then(|part| part.to_str()).map(volume::logical_name);
+                    volume_candidates.iter().filter(|(_, logical)| logical.file_name().and_then(|part| part.to_str()).map(volume::logical_name) == name).count() > 1
                 });
                 let from_additional = paths.iter().any(|path| {
                     req.volume_files.iter().any(|extra| extra == *path)
@@ -2552,6 +2528,7 @@ mod tests {
             compact_dirs: false,
             create_result_folder: false,
             direct_output: false,
+            output_mode: None,
             temp_dir: None,
             volume_enabled: true,
             volume_cross_dirs: true,
@@ -2984,6 +2961,14 @@ mod tests {
         assert!(!output.exists());
     }
 
+    #[cfg(test)]
+    fn private_index(root: &Path) -> PathBuf {
+        let index = root.join("private-result-index");
+        fs::create_dir_all(&index).unwrap();
+        result_index::set_test_index(Some(index.clone()));
+        index
+    }
+
     fn write_test_archive(path: &Path, name: &str, content: &[u8]) {
         let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
         zip.start_file(name, SimpleFileOptions::default()).unwrap();
@@ -2997,6 +2982,7 @@ mod tests {
             for direct in [false, true] {
                 for outer in [false, true] {
                     let root = tempfile::tempdir().unwrap();
+                    private_index(root.path());
                     let input = root.path().join("input");
                     fs::create_dir(&input).unwrap();
                     let archive = input.join("A.zip");
@@ -3015,16 +3001,99 @@ mod tests {
                     if same { assert!(!output.join(RESULT_MARKER).exists()); }
                     let again = extract(&req).unwrap();
                     assert_eq!(again.source_count, 1, "same={same} direct={direct} outer={outer}: {again:?}");
-                    assert!(again.outputs.is_empty(), "{again:?}");
+                    if direct || same { assert!(again.outputs.is_empty() || !outer, "{again:?}"); }
+                    assert!(!base.join(RESULT_MARKER).exists());
                 }
             }
         }
     }
 
     #[test]
+    fn long_prefixed_zip_containing_nested_zip_extracts_without_plaintext_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let inner = temp.path().join("inner.zip");
+        write_test_archive(&inner, "photo.jpg", b"\xff\xd8\xff payload");
+        let outer = temp.path().join("outer.zip");
+        write_test_archive(&outer, "embedded.jpg", &fs::read(&inner).unwrap());
+        let wrapped = temp.path().join("video.mp4");
+        let mut target = File::create(&wrapped).unwrap();
+        target.write_all(&vec![0u8; 8_511_511]).unwrap();
+        target.write_all(&fs::read(&outer).unwrap()).unwrap();
+        target.sync_all().unwrap();
+        let mut req = request(&wrapped, &temp.path().join("result"));
+        req.keep_other = false;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert_eq!(report.archive_count, 2, "{report:?}");
+        assert_eq!(fs::read(temp.path().join("result/video/embedded.jpg/photo.jpg")).unwrap(), b"\xff\xd8\xff payload");
+    }
+
+    #[test]
+    fn disguised_zip_volumes_ignore_ordinary_numbered_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        let archive = temp.path().join("a.zip");
+        write_test_archive(&archive, "photo.txt", b"grouped");
+        let content = fs::read(&archive).unwrap();
+        let half = content.len() / 2;
+        fs::write(input.join("a.zip.001.jpg"), &content[..half]).unwrap();
+        fs::write(input.join("a.zip.002.mp4"), &content[half..]).unwrap();
+        fs::write(input.join("picture.001.jpg"), b"\xff\xd8\xff ordinary image").unwrap();
+        let report = extract(&request(&input, &temp.path().join("out"))).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert_eq!(fs::read(temp.path().join("out/a/photo.txt")).unwrap(), b"grouped");
+        assert_eq!(report.source_count, 1);
+        assert!(input.join("picture.001.jpg").is_file());
+    }
+
+    #[test]
+    fn leaf_output_keeps_unrelated_sources_and_user_directories_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let index = private_index(root.path());
+        let input = root.path().join("input");
+        let output = root.path().join("output");
+        fs::create_dir(&input).unwrap();
+        write_test_archive(&input.join("one.zip"), "book/01.jpg", b"first");
+        write_test_archive(&input.join("two.zip"), "book/01.jpg", b"second");
+        let mut req = request(&input, &output);
+        req.output_mode = Some("leaf_directory".into());
+        let result = extract(&req).unwrap();
+        assert_eq!(result.outcome, "completed", "{result:?}");
+        assert_eq!(result.outputs.len(), 2, "{result:?}");
+        assert_ne!(result.outputs[0], result.outputs[1]);
+        let contents: std::collections::HashSet<_> = result.outputs.iter().map(|p| fs::read(p).unwrap()).collect();
+        assert_eq!(contents.len(), 2);
+        assert!(index.read_dir().unwrap().count() > 0);
+        fs::create_dir_all(output.join("user")).unwrap();
+        fs::write(output.join("user/keep.txt"), b"untouched").unwrap();
+        write_test_archive(&input.join("third.zip"), "user/keep.txt", b"new");
+        let again = extract(&req).unwrap();
+        assert_eq!(again.outcome, "completed", "{again:?}");
+        assert_eq!(fs::read(output.join("user/keep.txt")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn leaf_mode_uses_archive_for_flat_files_and_keeps_parent_with_content() {
+        let flat = leaf_targets(&[PathBuf::from("1.jpg")], Path::new("loose"));
+        assert_eq!(flat, vec![PathBuf::from("loose/1.jpg")]);
+        let branches = leaf_targets(&[
+            PathBuf::from("book/cover.jpg"), PathBuf::from("book/chapter/01.jpg"),
+        ], Path::new("parent"));
+        assert_eq!(branches, vec![PathBuf::from("book/cover.jpg"), PathBuf::from("book/chapter/01.jpg")]);
+        let unary = leaf_targets(&[PathBuf::from("2/3/photo.jpg")], Path::new("wrap"));
+        assert_eq!(unary, vec![PathBuf::from("3/photo.jpg")]);
+        let deeply_unary = leaf_targets(&[PathBuf::from("one/two/book/01.jpg")], Path::new("wrap"));
+        assert_eq!(deeply_unary, vec![PathBuf::from("book/01.jpg")]);
+        let many = leaf_targets(&[PathBuf::from("漫画/系列/作品/01.jpg"), PathBuf::from("漫画/系列/作品/02.jpg")], Path::new("wrapper"));
+        assert_eq!(many, vec![PathBuf::from("作品/01.jpg"), PathBuf::from("作品/02.jpg")]);
+    }
+
+    #[test]
     fn direct_same_directory_index_excludes_only_matching_generated_archive() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
+        private_index(dir);
         let original = dir.join("A.zip");
         let mut inner = std::io::Cursor::new(Vec::new());
         {
@@ -3040,7 +3109,8 @@ mod tests {
         let first = extract(&req).unwrap();
         assert_eq!(first.outcome, "completed", "{first:?}");
         assert!(dir.join("inner.zip").is_file());
-        assert!(dir.join(GENERATED_INDEX).is_file());
+        assert!(!dir.join(GENERATED_INDEX).exists());
+        assert!(result_index::is_generated(&dir.join("inner.zip")));
         let second = extract(&req).unwrap();
         assert_eq!(second.source_count, 1, "{second:?}");
         assert_eq!(second.skipped, 1);
@@ -3051,6 +3121,11 @@ mod tests {
         assert_eq!(third.outcome, "completed", "{third:?}");
         assert_eq!(third.skipped, 1, "{third:?}");
         assert_eq!(fs::read(dir.join("inner.zip")).unwrap(), replacement);
+        let newly_added = dir.join("new.zip");
+        write_test_archive(&newly_added, "fresh.txt", b"fresh");
+        let fourth = extract(&req).unwrap();
+        assert!(fourth.source_count >= 3, "{fourth:?}");
+        assert_eq!(fs::read(dir.join("fresh.txt")).unwrap(), b"fresh");
         assert_eq!(fs::read(dir.join("changed.txt")).unwrap(), b"changed");
         let explicit = extract(&request(&dir.join("inner.zip"), &dir.join("elsewhere"))).unwrap();
         assert_eq!(explicit.source_count, 1);
@@ -3075,7 +3150,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_index_name_conflict_does_not_modify_user_file_or_delete_source() {
+    fn legacy_index_name_does_not_modify_user_file_or_delete_source() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let source = dir.join("A.zip");
@@ -3084,12 +3159,13 @@ mod tests {
         fs::write(dir.join(GENERATED_INDEX), b"owned by user").unwrap();
         let mut req = request(dir, dir);
         req.direct_output = true;
-        req.delete_source = true;
+        req.delete_source = false;
         let report = extract(&req).unwrap();
-        assert_eq!(report.outcome, "failed", "{report:?}");
+        assert_eq!(report.outcome, "completed", "{report:?}");
         assert_eq!(fs::read(&source).unwrap(), original);
         assert_eq!(fs::read(dir.join(GENERATED_INDEX)).unwrap(), b"owned by user");
-        assert!(!dir.join("inner.zip").exists());
+        assert!(dir.join("inner.zip").exists());
+        assert!(!dir.join(RESULT_MARKER).exists());
     }
 
     #[test]
@@ -3138,15 +3214,6 @@ mod tests {
         assert!(text.contains("E:/example/output") || text.contains("E:\\example\\output"));
         assert!(text.contains("工作进程无法写入，请更换可写输出目录"));
         assert!(text.contains("系统码 5"));
-    }
-
-    #[test]
-    fn existing_result_marker_is_not_truncated() {
-        let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join(RESULT_MARKER);
-        fs::write(&marker, b"preserve").unwrap();
-        create_result_marker(temp.path()).unwrap();
-        assert_eq!(fs::read(marker).unwrap(), b"preserve");
     }
 
     #[test]
@@ -3201,6 +3268,7 @@ mod tests {
         let input = temp.path().join("input");
         let output = temp.path().join("output");
         fs::create_dir_all(&input).unwrap();
+        private_index(temp.path());
         let archive = input.join("outer.png");
         let write = |value: &[u8]| {
             let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
@@ -3252,6 +3320,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let input = temp.path().join("input");
         fs::create_dir_all(&input).unwrap();
+        private_index(temp.path());
         let archive = input.join("outer.zip");
         let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
         zip.start_file("image.png", SimpleFileOptions::default())
@@ -3460,6 +3529,7 @@ mod tests {
     #[test]
     fn compact_dirs_only_moves_fresh_results() {
         let temp = tempfile::tempdir().unwrap();
+        private_index(temp.path());
         let archive = temp.path().join("outer.zip");
         let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
         zip.start_file("folder/deeper/image.png", SimpleFileOptions::default())

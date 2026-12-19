@@ -35,7 +35,9 @@ fn volume_name(path: &Path) -> Result<String> {
     let name = path.file_name().and_then(|name| name.to_str()).ok_or(ExtractError("VOLUME_UNSUPPORTED"))?;
     let rel = safe_member(Path::new(name))?;
     if rel.components().count() != 1 { return Err(ExtractError("VOLUME_UNSUPPORTED").into()); }
-    Ok(name.to_owned())
+    let normalized = crate::volume::logical_name(name);
+    safe_member(Path::new(&normalized))?;
+    Ok(normalized)
 }
 
 fn first_volume(names: &[String]) -> Result<usize> {

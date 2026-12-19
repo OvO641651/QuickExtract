@@ -200,6 +200,8 @@ struct Config {
     #[serde(default)]
     direct_output: bool,
     #[serde(default)]
+    output_mode: Option<String>,
+    #[serde(default)]
     organize: Option<Organize>,
 }
 #[derive(Deserialize)]
@@ -619,6 +621,10 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         let _ = workspace.cleanup().await;
         return bad(StatusCode::BAD_REQUEST, "paths do not match uploaded files");
     }
+    if c.output_mode.as_deref().is_some_and(|mode| !matches!(mode, "archive_name" | "leaf_directory" | "direct")) {
+        let _ = workspace.cleanup().await;
+        return bad(StatusCode::BAD_REQUEST, "invalid output mode");
+    }
     if c.compress.is_some() && c.organize.is_some() {
         let _ = workspace.cleanup().await;
         return bad(StatusCode::BAD_REQUEST, "incompatible task modes");
@@ -702,7 +708,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     let msg = if let Some(compress) = compression {
         json!({"op":"compress","id":id,"compress":compress,"output":output})
     } else {
-        json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"layer_passwords":c.layer_passwords,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"volume_enabled":c.volume_enabled,"volume_cross_dirs":c.volume_cross_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"})
+        json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"layer_passwords":c.layer_passwords,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"volume_enabled":c.volume_enabled,"volume_cross_dirs":c.volume_cross_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"output_mode":c.output_mode,"delete_source":false,"engine":"auto"})
     };
     let child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
@@ -711,6 +717,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
         .env("TEMP", &temp)
         .env("TMP", &temp)
         .env("TMPDIR", &temp)
+        .env_remove("QE_RESULT_INDEX")
         .kill_on_drop(true)
         .spawn()
     {
@@ -1409,6 +1416,13 @@ mod tests {
         assert!(!valid_rel("../private/a.part01.rar"));
         let config: Config = serde_json::from_value(json!({"volume_enabled":false,"volume_cross_dirs":false})).unwrap();
         assert!(!config.volume_enabled && !config.volume_cross_dirs);
+        let config: Config = serde_json::from_value(json!({"output_mode":"leaf_directory"})).unwrap();
+        assert_eq!(config.output_mode.as_deref(), Some("leaf_directory"));
+        // Unknown browser-supplied local paths are not fields of Config and are
+        // never copied into the explicitly constructed Worker request.
+        let allowed = json!({"output_mode":config.output_mode,"volume_enabled":config.volume_enabled});
+        assert_eq!(allowed["output_mode"], "leaf_directory");
+        assert!(allowed.get("volume_dirs").is_none());
     }
     #[test]
     fn report_allowlist_strips_server_paths_secrets_and_invalid_issue_sources() {

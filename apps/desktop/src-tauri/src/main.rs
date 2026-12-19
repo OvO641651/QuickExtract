@@ -148,6 +148,11 @@ fn worker_path() -> Result<PathBuf, String> {
 fn cache_index(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("cache-v1"))
 }
+fn result_index(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let path = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("results-v1");
+    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
 fn cache_legacy() -> Result<PathBuf, String> {
     Ok(project_directory()?.join(".work").join("t"))
 }
@@ -205,6 +210,31 @@ async fn cache_empty_clean(ids: Vec<String>, preview: State<'_, Arc<cache_store:
         cache_store::empty_clean(&preview, &ids)
     }).await.map_err(|error| error.to_string())?
 }
+#[tauri::command]
+async fn result_marker_scan(root: String,
+    preview: State<'_, Arc<cache_store::MarkerPreview>>, activity: State<'_, Arc<Activity>>) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let preview = preview.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        cache_store::result_marker_scan(&preview, &root)
+    }).await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
+async fn result_marker_clean(ids: Vec<String>, app: tauri::AppHandle,
+    preview: State<'_, Arc<cache_store::MarkerPreview>>,
+    activity: State<'_, Arc<Activity>>) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let preview = preview.inner().clone();
+    let index = result_index(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        cache_store::result_marker_clean(&preview, &ids, &index)
+    }).await.map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn cache_open(id: String, app: tauri::AppHandle) -> Result<(), String> {
     let index = cache_index(&app)?;
@@ -322,6 +352,7 @@ fn task_request(config: &Value, id: &str, temp_dir: Option<&Path>) -> Result<Val
         "compact_dirs":config["compact_dirs"].as_bool().unwrap_or(false),
         "create_result_folder":config["create_result_folder"].as_bool().unwrap_or(false),
         "direct_output":config["direct_output"].as_bool().unwrap_or(false),
+        "output_mode":config["output_mode"].as_str().filter(|value| matches!(*value, "archive_name" | "leaf_directory" | "direct")),
         "media":config["media"].as_str().unwrap_or("image"),
         "keep_other":config["keep_other"].as_bool().unwrap_or(false),
         "delete_source":config["delete_source"].as_bool().unwrap_or(false),
@@ -386,6 +417,7 @@ fn start_task(
     };
     let mut command = Command::new(worker);
     command.creation_flags(0x08000000);
+    command.env("QE_RESULT_INDEX", result_index(&app)?);
     if let (Some(lease), Some(plan)) = (&lease, &plan) {
         command.env("TEMP", &lease.path).env("TMP", &lease.path)
             .env("QE_CACHE_RESERVE_BYTES", plan["reserve_bytes"].as_u64().unwrap_or(0).to_string())
@@ -971,9 +1003,9 @@ mod tests {
         assert_eq!(extraction["volume_delete_confirmed"], false);
         let options = json!({"input_dir":"input","output_dir":r"C:\output", "volume_enabled":true,
             "volume_cross_dirs":false,"volume_dirs":["archive"],"volume_files":["part1.7z"],
-            "volume_preferred":["part2.7z"],"volume_queue_dirs":["queue"],"volume_delete_confirmed":true});
+            "volume_preferred":["part2.7z"],"volume_queue_dirs":["queue"],"volume_delete_confirmed":true,"output_mode":"leaf_directory"});
         let extraction = task_request(&options, "extract", Some(Path::new(r"C:\cache\task"))).unwrap();
-        for key in ["volume_enabled", "volume_cross_dirs", "volume_dirs", "volume_files", "volume_preferred", "volume_queue_dirs", "volume_delete_confirmed"] {
+        for key in ["volume_enabled", "volume_cross_dirs", "volume_dirs", "volume_files", "volume_preferred", "volume_queue_dirs", "volume_delete_confirmed", "output_mode"] {
             assert_eq!(extraction[key], options[key]);
         }
     }
@@ -997,6 +1029,7 @@ fn main() {
         .manage(Tasks::default())
         .manage(Arc::new(Activity::default()))
         .manage(Arc::new(cache_store::EmptyPreview::default()))
+        .manage(Arc::new(cache_store::MarkerPreview::default()))
         .manage(VaultState {
             path: vault_path,
             operation: Mutex::new(()),
@@ -1026,6 +1059,8 @@ fn main() {
             cache_clean_legacy,
             cache_empty_scan,
             cache_empty_clean,
+            result_marker_scan,
+            result_marker_clean,
             cache_open,
             probe_output,
             open_vault_window,
