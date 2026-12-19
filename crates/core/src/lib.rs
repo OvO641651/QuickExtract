@@ -1277,6 +1277,45 @@ fn output_mode(req: &Request) -> Result<&str> {
     }
 }
 
+/// Encode a user-supplied ZIP password exactly as CP936, without best-fit or
+/// replacement characters. This is only considered after ZIP authentication
+/// rejects the original UTF-8 bytes for the first encrypted entry.
+#[cfg(windows)]
+fn cp936_password(password: &str) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    const CP936: u32 = 936;
+    const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WideCharToMultiByte(code_page: u32, flags: u32, wide: *const u16, wide_len: i32,
+            bytes: *mut u8, byte_len: i32, default: *const c_void, used_default: *mut i32) -> i32;
+        fn MultiByteToWideChar(code_page: u32, flags: u32, bytes: *const u8, byte_len: i32,
+            wide: *mut u16, wide_len: i32) -> i32;
+    }
+    let wide: Vec<u16> = password.encode_utf16().collect();
+    let wide_len = i32::try_from(wide.len()).ok()?;
+    if wide_len == 0 { return None; }
+    let mut substituted = 0;
+    let size = unsafe { WideCharToMultiByte(CP936, WC_NO_BEST_FIT_CHARS, wide.as_ptr(), wide_len,
+        std::ptr::null_mut(), 0, std::ptr::null(), &mut substituted) };
+    if size <= 0 || substituted != 0 { return None; }
+    let mut bytes = vec![0u8; size as usize];
+    substituted = 0;
+    if unsafe { WideCharToMultiByte(CP936, WC_NO_BEST_FIT_CHARS, wide.as_ptr(), wide_len,
+        bytes.as_mut_ptr(), size, std::ptr::null(), &mut substituted) } != size || substituted != 0 {
+        return None;
+    }
+    let decoded_len = unsafe { MultiByteToWideChar(CP936, 0, bytes.as_ptr(), size, std::ptr::null_mut(), 0) };
+    if decoded_len <= 0 || decoded_len as usize != wide.len() { return None; }
+    let mut decoded = vec![0u16; decoded_len as usize];
+    if unsafe { MultiByteToWideChar(CP936, 0, bytes.as_ptr(), size, decoded.as_mut_ptr(), decoded_len) }
+        != decoded_len || decoded != wide { return None; }
+    Some(bytes)
+}
+
+#[cfg(not(windows))]
+fn cp936_password(_password: &str) -> Option<Vec<u8>> { None }
+
 fn password_at_depth(req: &Request, depth: u32) -> Option<&str> {
     req.layer_passwords
         .get(depth as usize)
@@ -1317,15 +1356,39 @@ fn extract_zip_reader<R: Read + Seek>(
     })?;
     check_space(stage.path(), declared, true)?;
     let mut staged_files = Vec::new();
+    let password = password_at_depth(req, depth);
+    let mut password_bytes = password.map(|secret| secret.as_bytes().to_vec());
+    // Fix one byte representation before staging any member. Never retry an
+    // invalid data stream or a later archive member with another encoding.
+    if let Some(secret) = password.filter(|secret| secret.chars().any(|ch|
+        matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}'))) {
+        for index in 0..archive.len() {
+            let encrypted = { archive.by_index_raw(index)?.encrypted() };
+            if !encrypted { continue; }
+            let utf8_auth = archive.by_index_decrypt(index, secret.as_bytes()).map(|_| ());
+            if let Err(error) = utf8_auth {
+                if !matches!(error, ZipError::InvalidPassword) { return Err(zip_error(error, true, true)); }
+                if let Some(encoded) = cp936_password(secret) {
+                    // The ZIP engine authenticates the candidate; encoding alone
+                    // never proves a password correct.
+                    archive.by_index_decrypt(index, &encoded)
+                        .map_err(|error| zip_error(error, true, true))?;
+                    password_bytes = Some(encoded);
+                } else {
+                    return Err(zip_error(error, true, true));
+                }
+            }
+            break;
+        }
+    }
     let extraction = (|| -> Result<()> {
         for index in 0..archive.len() {
             if report.entries.saturating_add(staged_files.len() as u64) >= req.limits.max_entries {
                 return Err(ExtractError("RESOURCE_LIMIT").into());
             }
-            let password = password_at_depth(req, depth);
-            let mut entry = match password {
-                Some(password) => archive
-                    .by_index_decrypt(index, password.as_bytes())
+            let mut entry = match password_bytes.as_deref() {
+                Some(bytes) => archive
+                    .by_index_decrypt(index, bytes)
                     .map_err(|error| zip_error(error, true, true))?,
                 None => archive
                     .by_index(index)
@@ -2538,6 +2601,63 @@ mod tests {
             volume_queue_dirs: Vec::new(),
             volume_delete_confirmed: false,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cp936_password_is_strict_reversible_and_keeps_original_text() {
+        assert_eq!(cp936_password("中文密码"), Some(vec![0xd6, 0xd0, 0xce, 0xc4, 0xc3, 0xdc, 0xc2, 0xeb]));
+        assert_eq!(cp936_password("abc123"), Some(b"abc123".to_vec()));
+        assert!(cp936_password("中文\u{1f680}").is_none());
+        assert!(cp936_password("中文\u{1f9ea}").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zip_cp936_retry_only_after_utf8_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("legacy.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("photo.jpg", SimpleFileOptions::default()
+            .with_deprecated_encryption(&cp936_password("中文密码").unwrap())).unwrap();
+        zip.write_all(b"\xff\xd8\xff legacy").unwrap();
+        zip.finish().unwrap();
+        let mut req = request(&archive, &temp.path().join("decoded"));
+        req.password = Some("中文密码".into());
+        let done = extract(&req).unwrap();
+        assert_eq!(done.outcome, "completed", "{done:?}");
+        assert!(done.password_verified);
+        assert_eq!(fs::read(temp.path().join("decoded/legacy/photo.jpg")).unwrap(), b"\xff\xd8\xff legacy");
+        req.output = temp.path().join("wrong");
+        req.password = Some("中文错码".into());
+        let wrong = extract(&req).unwrap();
+        assert_eq!(wrong.error_code.as_deref(), Some("WRONG_PASSWORD"));
+        assert!(wrong.outputs.is_empty());
+    }
+
+    #[test]
+    fn zip_utf8_password_keeps_existing_aes_behavior() {
+        let temp = tempfile::tempdir().unwrap();
+        let payload = temp.path().join("payload.jpg");
+        fs::write(&payload, b"\xff\xd8\xff image").unwrap();
+        let archive = temp.path().join("utf8.zip");
+        codec::create(&archive, "zip", "store", Some("中文密码"), false,
+            &[(payload, "payload.jpg".into())]).unwrap();
+        let mut req = request(&archive, &temp.path().join("success"));
+        req.password = Some("中文密码".into());
+        let done = extract(&req).unwrap();
+        assert_eq!(done.outcome, "completed", "{done:?}");
+        assert!(done.password_verified);
+        assert_eq!(fs::read(temp.path().join("success/utf8/payload.jpg")).unwrap(), b"\xff\xd8\xff image");
+        req.output = temp.path().join("wrong");
+        req.password = Some("中文错码".into());
+        let wrong = extract(&req).unwrap();
+        assert_eq!(wrong.error_code.as_deref(), Some("WRONG_PASSWORD"), "{wrong:?}");
+        assert!(wrong.outputs.is_empty());
+        req.output = temp.path().join("ascii");
+        req.password = Some("ascii".into());
+        let ascii_wrong = extract(&req).unwrap();
+        assert_eq!(ascii_wrong.error_code.as_deref(), Some("WRONG_PASSWORD"), "{ascii_wrong:?}");
     }
 
     #[test]
