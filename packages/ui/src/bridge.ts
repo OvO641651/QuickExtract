@@ -59,6 +59,24 @@ export interface OutputProbe { ok: boolean; error?: string; available_bytes?: nu
 export interface VaultList { entries: VaultEntry[]; auto_fill: boolean; ask_save: boolean; last_id: string | null }
 export function createBridge(mode: Mode) {
   return {
+    desktopTrayAvailable(): Promise<boolean> {
+      return mode === 'desktop' ? invoke('desktop_tray_available') : Promise.resolve(false);
+    },
+    desktopClosePreference(): Promise<'ask' | 'hide' | 'quit'> {
+      return mode === 'desktop' ? invoke('desktop_close_preference_read') : Promise.resolve('ask');
+    },
+    setDesktopClosePreference(value: 'ask' | 'hide' | 'quit'): Promise<void> {
+      return mode === 'desktop' ? invoke('desktop_close_preference', { value }) : Promise.reject(new Error('仅桌面版支持此设置'));
+    },
+    desktopQueueCancelRequested(): Promise<boolean> {
+      return mode === 'desktop' ? invoke('desktop_queue_cancel_requested') : Promise.resolve(false);
+    },
+    desktopQueueState(running: boolean): Promise<void> {
+      return mode === 'desktop' ? invoke('desktop_queue_state', { running }) : Promise.resolve();
+    },
+    desktopExitAction(action: 'keep' | 'hide' | 'wait' | 'cancel'): Promise<void> {
+      return mode === 'desktop' ? invoke('desktop_exit_action', { action }) : Promise.reject(new Error('仅桌面版支持此操作'));
+    },
     async pickDirectory() {
       return open({ directory: true, multiple: false, title: '选择文件夹' });
     },

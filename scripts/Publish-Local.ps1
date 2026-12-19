@@ -48,7 +48,7 @@ New-Item -ItemType Directory -Path $workRoot -Force | Out-Null
 $stage = Join-Path $workRoot ('publish-' + [guid]::NewGuid().ToString('N'))
 $buildOutput = Join-Path $stage 'package'
 $unpacked = Join-Path $stage 'unpacked'
-$packageName = 'QuickExtract-0.7.5.zip'
+$packageName = 'QuickExtract-0.7.6.zip'
 $zip = Join-Path $buildOutput $packageName
 $published = $false
 try {

@@ -43,7 +43,7 @@ try {
     if (-not $state) { throw 'Launcher did not report readiness; inspect instance service.log.' }
     if ($state.url -eq 'http://127.0.0.1:18787') { throw 'Port collision did not select a free port' }
     $health = Invoke-RestMethod -Uri ($state.url + '/api/health') -TimeoutSec 8
-    if ($health.service -ne 'quickextract' -or $health.status -ne 'ready' -or -not $health.worker_ready -or $health.version -ne '0.7.5') { throw 'Health did not confirm this ready service' }
+    if ($health.service -ne 'quickextract' -or $health.status -ne 'ready' -or -not $health.worker_ready -or $health.version -ne '0.7.6') { throw 'Health did not confirm this ready service' }
     $second = [System.Diagnostics.Process]::Start($psi)
     if (-not $second.WaitForExit(8000)) { throw 'Second invocation did not reuse first tray instance' }
     $again = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json

@@ -11,7 +11,16 @@
 /release/**/runtime/
 /release/**/scratch/
 /output/
-/docs/
+/docs/*
+!/docs/MAINTAINER-DEPLOYMENT.md
+!/docs/MULTILAYER-COMPRESSION.md
+!/docs/123/
+!/docs/image/
+/docs/image/1.jpg
+/docs/image/12.jpg
+/docs/image/123.jpg
+!/docs/123/1.zi1
+!/docs/docs.zi删.png
 /.quickextract-data/
 /data/
 /QuickExtract.exe

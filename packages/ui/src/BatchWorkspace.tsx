@@ -36,6 +36,13 @@ function redact(value: string, secrets: string[]) { return secrets.reduce((str, 
 function volumeError(code?: string) { return !!code && (code.startsWith('VOLUME_') || code.startsWith('PART_') || code === 'SPLIT_MANIFEST_INVALID'); }
 export function BatchWorkspace({ enabled, mode, bridge, config, globalLayers, layerFallback, onLayerFallbackChange, onGlobalPasswordChange, onGlobalLayersChange, onConfigChange, blocked, onActiveChange }: { enabled: boolean; mode: Mode; bridge: Bridge; config: TaskConfig; globalLayers: string[]; layerFallback: 'global' | 'none'; onLayerFallbackChange: (value: 'global' | 'none') => void; onGlobalPasswordChange: (password: string) => void; onGlobalLayersChange: (passwords: string[]) => void; onConfigChange: (config: TaskConfig | ((previous: TaskConfig) => TaskConfig)) => void; blocked: boolean; onActiveChange: (busy: boolean) => void }) {
   const [rows, setRows] = useState<Row[]>([]);
+  useEffect(() => {
+    if (mode !== 'desktop') return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen('desktop-cancel-queue', () => { stop.current = 'all'; skip.current = false; }).then(fn => { if (disposed) fn(); else unlisten = fn; });
+    return () => { disposed = true; unlisten?.(); };
+  }, [mode]);
   const rowsRef = useRef(rows); rowsRef.current = rows;
   const nextId = useRef(0);
   const running = useRef(false);
@@ -141,7 +148,9 @@ export function BatchWorkspace({ enabled, mode, bridge, config, globalLayers, la
     }
     running.current = true; stop.current = 'none'; skip.current = false; setBusy(true); setError(''); setShowReport(true);
     try {
+      if (mode === 'desktop') await bridge.desktopQueueState(true);
       for (const original of list) {
+        if (mode === 'desktop' && await bridge.desktopQueueCancelRequested()) stop.current = 'all';
         if (shouldStop()) break;
         const row = rowsRef.current.find(item => item.id === original.id);
         if (!row || row.state !== 'pending') continue;
@@ -162,6 +171,7 @@ export function BatchWorkspace({ enabled, mode, bridge, config, globalLayers, la
           change(row.id, { task: next });
           let snapshot = next;
           while (!terminal.has(snapshot.status)) {
+            if (mode === 'desktop' && await bridge.desktopQueueCancelRequested()) stop.current = 'all';
             if ((stopAll() || skip.current) && !cancelRequested.current) { cancelRequested.current = true; await bridge.cancel(next.id); }
             await new Promise(resolve => setTimeout(resolve, 800));
             snapshot = await bridge.status(next.id);
@@ -176,7 +186,7 @@ export function BatchWorkspace({ enabled, mode, bridge, config, globalLayers, la
         finally { currentId.current = null; skip.current = false; }
       }
       if (stopAll()) setRows(old => old.map(row => row.state === 'pending' ? { ...row, state: 'cancelled', error: '已取消队列中尚未启动的任务' } : row));
-    } finally { running.current = false; setBusy(false); setVolumeOverrides(old => Object.fromEntries(Object.entries(old).map(([id, value]) => [id, { ...value, volume_delete_confirmed: false }]))); onConfigChange(old => ({ ...old, volume_delete_confirmed: false })); }
+    } finally { running.current = false; setBusy(false); if (mode === 'desktop') await bridge.desktopQueueState(false).catch(e => setError(`队列退出状态更新失败：${text(e)}`)); setVolumeOverrides(old => Object.fromEntries(Object.entries(old).map(([id, value]) => [id, { ...value, volume_delete_confirmed: false }]))); onConfigChange(old => ({ ...old, volume_delete_confirmed: false })); }
   }
   async function cancelCurrent(alsoStop = false, skipItem = false) {
     if (alsoStop) stop.current = 'all';

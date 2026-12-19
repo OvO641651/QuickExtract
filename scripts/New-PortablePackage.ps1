@@ -1,9 +1,9 @@
-# Build a portable 0.7.5 package from explicitly selected release files only.
+# Build a portable 0.7.6 package from explicitly selected release files only.
 [CmdletBinding()]
 param([string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'release\packages'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$version = '0.7.5'
+$version = '0.7.6'
 $desktop = Join-Path $root 'release\QuickExtract'
 $web = Join-Path $root 'release\Web'
 $allowed = [ordered]@{
@@ -55,7 +55,7 @@ try {
     }
     $readme = Join-Path $stage '使用说明.txt'
     @'
-QuickExtract 0.7.5 便携版
+QuickExtract 0.7.6 便携版
 
 双击 QuickExtract.exe 启动桌面版；双击 QuickExtract-Web.exe 启动本地 Web 版。
 请保持两个启动程序、runtime 目录、许可证及此说明处于同一个目录。

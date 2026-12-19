@@ -1,4 +1,6 @@
-# 快速解压（Windows 桌面版）
+# 历史 Python/Tkinter 原型（不再是当前发布版）
+
+此目录仅作早期实现记录。当前 Windows 桌面版与本机网页版见[仓库首页](../../README.md)，不要把这里的启动说明或旧引擎行为当作现行发布包。
 
 一个用于批量处理异常扩展名和多层嵌套压缩包的 Windows 小工具。界面使用 Python 内置 Tkinter，不需要额外 Python GUI 包。
 

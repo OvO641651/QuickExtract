@@ -4,6 +4,7 @@ mod vault;
 mod move_paths;
 mod cache_policy;
 mod cache_store;
+mod desktop_instance;
 
 use quickextract_core::{move_batch, organize::{self, Options, Plan}};
 use serde_json::{json, Value};
@@ -19,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State, WebviewUrl};
+use tauri::{menu::{Menu, MenuItem}, tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}};
 
 #[derive(Clone)]
 struct Task {
@@ -63,6 +65,59 @@ impl Activity {
         self.busy.store(false, Ordering::Release);
     }
 }
+#[derive(Default)]
+struct DesktopState {
+    exit_requested: AtomicBool,
+    queue_running: AtomicBool,
+    queue_cancel_requested: AtomicBool,
+    tray_available: AtomicBool,
+    last_output: Mutex<Option<PathBuf>>,
+    tray: Mutex<Option<TrayItems>>,
+}
+struct TrayItems { status: MenuItem<tauri::Wry>, output: MenuItem<tauri::Wry> }
+
+fn runtime_busy(app: &tauri::AppHandle) -> bool {
+    app.state::<Arc<Activity>>().busy.load(Ordering::Acquire)
+        || app.state::<DesktopState>().queue_running.load(Ordering::Acquire)
+}
+
+fn refresh_tray(app: &tauri::AppHandle) {
+    let state = app.state::<DesktopState>();
+    if let Ok(menu) = state.tray.lock() {
+        if let Some(menu) = menu.as_ref() {
+            let _ = menu.status.set_text(if runtime_busy(app) { "状态：任务运行中" } else { "状态：空闲" });
+            let _ = menu.output.set_enabled(!runtime_busy(app) && state.last_output.lock().is_ok_and(|output| output.as_ref().is_some_and(|path| path.is_dir())));
+        }
+    };
+}
+
+fn restore_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn request_quit(app: &tauri::AppHandle) {
+    restore_main(app);
+    let _ = app.emit("desktop-quit-requested", ());
+}
+
+fn exit_ready(requested: bool, active: bool, queue_running: bool) -> bool {
+    requested && !active && !queue_running
+}
+
+fn try_finish_exit(app: &tauri::AppHandle) {
+    refresh_tray(app);
+    let state = app.state::<DesktopState>();
+    if exit_ready(state.exit_requested.load(Ordering::Acquire),
+        app.state::<Arc<Activity>>().busy.load(Ordering::Acquire),
+        state.queue_running.load(Ordering::Acquire)) {
+        app.exit(0);
+    }
+}
+
 struct ActivityGuard(Arc<Activity>);
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
@@ -374,6 +429,78 @@ fn task_request(config: &Value, id: &str, temp_dir: Option<&Path>) -> Result<Val
 }
 
 #[tauri::command]
+fn desktop_tray_available(app: tauri::AppHandle) -> bool {
+    app.state::<DesktopState>().tray_available.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn desktop_queue_state(running: bool, app: tauri::AppHandle) {
+    let state = app.state::<DesktopState>();
+    state.queue_running.store(running, Ordering::Release);
+    if running { state.queue_cancel_requested.store(false, Ordering::Release); }
+    try_finish_exit(&app);
+}
+
+#[tauri::command]
+fn desktop_queue_cancel_requested(app: tauri::AppHandle) -> bool {
+    app.state::<DesktopState>().queue_cancel_requested.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn desktop_exit_action(action: String, app: tauri::AppHandle) -> Result<(), String> {
+    let state = app.state::<DesktopState>();
+    match action.as_str() {
+        "keep" => { state.exit_requested.store(false, Ordering::Release); restore_main(&app); }
+        "hide" => {
+            if !state.tray_available.load(Ordering::Acquire) { return Err("系统托盘不可用，无法隐藏窗口".into()); }
+            if let Some(window) = app.get_webview_window("main") { window.hide().map_err(|e| e.to_string())?; }
+        }
+        "wait" => { state.exit_requested.store(true, Ordering::Release); try_finish_exit(&app); }
+        "cancel" => {
+            state.exit_requested.store(true, Ordering::Release);
+            state.queue_cancel_requested.store(true, Ordering::Release);
+            let tasks = app.state::<Tasks>();
+            let pending: Vec<_> = tasks.lock().map_err(|_| "任务锁不可用")?.values().cloned().collect();
+            for task in pending {
+                let mut snapshot = task.snapshot.lock().map_err(|_| "任务状态锁不可用")?;
+                if snapshot["status"] == "running" {
+                    let mut child = task.process.lock().map_err(|_| "工作进程锁不可用")?;
+                    let _ = child.kill();
+                    snapshot["status"] = json!("cancelling");
+                    snapshot["message"] = json!("正在取消任务并清理缓存");
+                }
+            }
+            let _ = app.emit("desktop-cancel-queue", ());
+            try_finish_exit(&app);
+        }
+        _ => return Err("退出操作无效".into()),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_close_preference(value: String, app: tauri::AppHandle) -> Result<(), String> {
+    if !matches!(value.as_str(), "ask" | "hide" | "quit") { return Err("关闭行为无效".into()); }
+    let location = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&location).map_err(|e| e.to_string())?;
+    let path = location.join("desktop-close-v1.json");
+    let mut temp = tempfile::Builder::new().prefix(".qe-close-").tempfile_in(&location).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut temp, &json!({ "mode": value })).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(&path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_close_preference_read(app: tauri::AppHandle) -> String {
+    app.path().app_local_data_dir().ok().and_then(|dir| fs::read(dir.join("desktop-close-v1.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value["mode"].as_str().map(str::to_owned))
+        .filter(|mode| matches!(mode.as_str(), "ask" | "hide" | "quit"))
+        .unwrap_or_else(|| "ask".into())
+}
+
+#[tauri::command]
 fn start_task(
     config: Value,
     tasks: State<'_, Tasks>,
@@ -467,6 +594,7 @@ fn start_task(
             .clamp(1, 86400),
     );
     let reservation = reservation.take().expect("解压保留锁丢失");
+    let completion_app = app.clone();
     std::thread::spawn(move || {
         let _activity_guard = reservation;
         use std::io::Read;
@@ -571,6 +699,18 @@ fn start_task(
         }
         snapshot["cache_path"] = json!(cache_path);
         snapshot["cleanup"] = cleanup;
+        let completed = snapshot["status"] == "succeeded" && snapshot["report"]["outcome"] == "completed";
+        let output = snapshot["report"]["result_root"].as_str().map(PathBuf::from);
+        drop(snapshot);
+        if completed {
+            if let Some(path) = output.filter(|path| path.is_dir()) {
+                if let Ok(mut recent) = completion_app.state::<DesktopState>().last_output.lock() {
+                    *recent = Some(path);
+                }
+            }
+        }
+        drop(_activity_guard);
+        try_finish_exit(&completion_app);
     });
     Ok(snapshot)
 }
@@ -1010,6 +1150,14 @@ mod tests {
         }
     }
     #[test]
+    fn exit_waits_for_worker_cleanup_and_entire_batch_queue() {
+        assert!(!exit_ready(true, true, false));
+        assert!(!exit_ready(true, false, true));
+        assert!(!exit_ready(true, true, true));
+        assert!(!exit_ready(false, false, false));
+        assert!(exit_ready(true, false, false));
+    }
+    #[test]
     fn extraction_and_organization_share_reservation() {
         let activity = Arc::new(Activity::default());
         activity.reserve().unwrap();
@@ -1022,12 +1170,18 @@ mod tests {
 }
 
 fn main() {
+    let instance = match desktop_instance::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(error) => panic!("{error}"),
+    };
     let vault_path = data_directory()
         .expect("无法定位密码库目录")
         .join("passwords.dat");
     tauri::Builder::default()
         .manage(Tasks::default())
         .manage(Arc::new(Activity::default()))
+        .manage(DesktopState::default())
         .manage(Arc::new(cache_store::EmptyPreview::default()))
         .manage(Arc::new(cache_store::MarkerPreview::default()))
         .manage(VaultState {
@@ -1037,7 +1191,7 @@ fn main() {
         .manage(Organizer::default())
         .manage(Mover::default())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let index = cache_index(app.handle()).map_err(std::io::Error::other)?;
             std::thread::spawn(move || { let _ = cache_store::recover(&index); });
             let directory = data_directory()
@@ -1047,10 +1201,67 @@ fn main() {
             tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
                 .data_directory(directory)
                 .build()?;
+            let tray_setup = (|| -> tauri::Result<TrayItems> {
+            let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let output = MenuItem::with_id(app, "recent", "打开最近成功输出目录", false, None::<&str>)?;
+            let status = MenuItem::with_id(app, "status", "状态：空闲", false, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出轻解", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &output, &status, &quit])?;
+            let icon = app.default_window_icon().ok_or(tauri::Error::AssetNotFound("tray icon".into()))?;
+            TrayIconBuilder::new()
+                .icon(icon.clone())
+                .tooltip("轻解")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => restore_main(app),
+                    "recent" if !runtime_busy(app) => {
+                        if let Ok(recent) = app.state::<DesktopState>().last_output.lock() {
+                            if let Some(path) = recent.as_ref().filter(|path| path.is_dir()) {
+                                let _ = Command::new("explorer.exe").arg(path).spawn();
+                            }
+                        }
+                    },
+                    "quit" => request_quit(app),
+                    _ => {},
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(event, TrayIconEvent::Click { button: MouseButton::Left,
+                        button_state: MouseButtonState::Up, .. } | TrayIconEvent::DoubleClick { .. }) {
+                        restore_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            Ok(TrayItems { status, output })
+            })();
+            if let Ok(items) = tray_setup {
+                *app.state::<DesktopState>().tray.lock().unwrap() = Some(items);
+                app.state::<DesktopState>().tray_available.store(true, Ordering::Release);
+            }
+            instance.listen(app.handle().clone());
+            let monitor = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut was_busy = false;
+                loop {
+                    let busy = runtime_busy(&monitor);
+                    if busy != was_busy { refresh_tray(&monitor); was_busy = busy; }
+                    if monitor.state::<DesktopState>().exit_requested.load(Ordering::Acquire) && !busy {
+                        monitor.exit(0);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             start_task,
+            desktop_queue_state,
+            desktop_queue_cancel_requested,
+            desktop_tray_available,
+            desktop_exit_action,
+            desktop_close_preference,
+            desktop_close_preference_read,
             get_task_status,
             cancel_task,
             cache_plan,
@@ -1083,33 +1294,31 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("构建快速解压应用失败")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                // Keep the runtime alive while worker watchers wait and finish their leases.
-                let tasks = app.state::<Tasks>();
-                let pending: Vec<Task> = tasks.lock().unwrap().values().filter(|task| {
-                    matches!(task.snapshot.lock().unwrap()["status"].as_str(), Some("running" | "cancelling"))
-                }).cloned().collect();
-                if !pending.is_empty() {
-                    api.prevent_exit();
-                    for task in &pending {
-                        let mut snapshot = task.snapshot.lock().unwrap();
-                        if snapshot["status"] == "running" {
-                            snapshot["status"] = json!("cancelling");
-                            snapshot["message"] = json!("程序退出，正在清理临时文件");
-                        }
-                        let _ = task.process.lock().unwrap().kill();
-                    }
-                    let app = app.clone();
-                    std::thread::spawn(move || {
-                        for task in pending {
-                            while matches!(task.snapshot.lock().unwrap()["status"].as_str(), Some("running" | "cancelling")) {
-                                std::thread::sleep(Duration::from_millis(50));
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. }
+                if label == "main" => {
+                api.prevent_close();
+                {
+                    let preference = app.path().app_local_data_dir().ok()
+                        .and_then(|dir| fs::read(dir.join("desktop-close-v1.json")).ok())
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|value| value["mode"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "ask".into());
+                    match preference.as_str() {
+                        "hide" if app.state::<DesktopState>().tray_available.load(Ordering::Acquire) => {
+                            if let Some(window) = app.get_webview_window("main") {
+                                if window.hide().is_err() { restore_main(app); let _ = app.emit("desktop-close-requested", ()); }
                             }
-                        }
-                        app.exit(0);
-                    });
+                        },
+                        "quit" => request_quit(app),
+                        _ => { restore_main(app); let _ = app.emit("desktop-close-requested", ()); }
+                    }
                 }
-            }
+            },
+            tauri::RunEvent::ExitRequested { api, .. } if runtime_busy(app) => {
+                api.prevent_exit();
+                if !app.state::<DesktopState>().exit_requested.load(Ordering::Acquire) { request_quit(app); }
+            },
+            _ => {},
         });
 }

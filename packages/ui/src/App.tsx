@@ -162,6 +162,7 @@ export function App({ mode }: { mode: Mode }) {
   const [cachePanelKey, setCachePanelKey] = useState(0);
   const [showCacheManager, setShowCacheManager] = useState(false);
   const [cacheResidual, setCacheResidual] = useState(0);
+  useEffect(() => { if (mode !== 'desktop') return; let alive = true; void bridge.desktopClosePreference().then(value => { if (alive) setDesktopClosePreference(value); }).catch(() => {}); return () => { alive = false; }; }, [bridge, mode]);
   useEffect(() => { if (mode !== 'desktop') return; let alive = true; void bridge.cacheList().then(entries => { if (alive) setCacheResidual(entries.filter(item => item.status === 'pending' || item.status === 'legacy').length); }).catch(() => {}); return () => { alive = false; }; }, [bridge, mode, cachePanelKey]);
   const [checkingOutput, setCheckingOutput] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
@@ -183,11 +184,44 @@ export function App({ mode }: { mode: Mode }) {
   const [elapsed, setElapsed] = useState(0);
   const passwordRef = useRef<HTMLInputElement>(null);
   const [vaultPosition, setVaultPosition] = useState<{ top: number; left: number; width: number; maxHeight: number }>({ top: 0, left: 0, width: 280, maxHeight: 240 });
+  const [desktopClosePreference, setDesktopClosePreference] = useState<'ask' | 'hide' | 'quit'>('ask');
+  const [desktopTrayAvailable, setDesktopTrayAvailable] = useState(false);
+  useEffect(() => { if (mode !== 'desktop') return; let alive = true; void bridge.desktopTrayAvailable().then(value => { if (alive) setDesktopTrayAvailable(value); }).catch(() => {}); return () => { alive = false; }; }, [bridge, mode]);
+  const [closeDialog, setCloseDialog] = useState(false);
+  const [rememberCloseChoice, setRememberCloseChoice] = useState(true);
+  const [quitDialog, setQuitDialog] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const folderRef = useRef<HTMLInputElement>(null);
   const active = !!task && !terminal.has(task.status);
   const locked = active || busy || organizing || batchBusy || compressionActive;
+  useEffect(() => {
+    if (mode !== 'desktop') return;
+    let disposed = false;
+    const listeners: (() => void)[] = [];
+    void listen('desktop-close-requested', () => {
+      if (desktopClosePreference === 'quit') { if (locked) setQuitDialog(true); else void bridge.desktopExitAction('wait').catch(e => setError(errorText(e))); }
+      else if (locked && !desktopTrayAvailable) setQuitDialog(true);
+      else setCloseDialog(true);
+    }).then(fn => { if (disposed) fn(); else listeners.push(fn); });
+    void listen('desktop-quit-requested', () => {
+      if (locked) setQuitDialog(true);
+      else void bridge.desktopExitAction('wait').catch(e => setError(errorText(e)));
+    }).then(fn => { if (disposed) fn(); else listeners.push(fn); });
+    return () => { disposed = true; listeners.forEach(fn => fn()); };
+  }, [bridge, mode, desktopClosePreference, locked, desktopTrayAvailable]);
   const complete = !!task && ['completed', 'complete', 'succeeded', 'success'].includes(task.status);
+  async function closeChoice(action: 'keep' | 'hide' | 'wait' | 'cancel') {
+    try {
+      if (action === 'hide' && rememberCloseChoice && closeDialog) {
+        await bridge.setDesktopClosePreference('hide'); setDesktopClosePreference('hide');
+      }
+      if (action === 'wait' && rememberCloseChoice && closeDialog) {
+        await bridge.setDesktopClosePreference('quit'); setDesktopClosePreference('quit');
+      }
+      setCloseDialog(false); setQuitDialog(false);
+      await bridge.desktopExitAction(action === 'cancel' ? 'cancel' : action === 'hide' ? 'hide' : action === 'keep' ? 'keep' : 'wait');
+    } catch (e) { setError(`关闭操作失败：${errorText(e)}`); }
+  }
   const outcome = typeof task?.report?.outcome === 'string' ? task.report.outcome : task?.outcome;
   const outputs = metric(task, 'files_written', 'extracted_files', 'files');
   const hasOutput = outputs > 0;
@@ -465,6 +499,9 @@ export function App({ mode }: { mode: Mode }) {
       {mode === 'desktop' && page === 'vault' && <VaultPage bridge={bridge} blocked={locked} onChange={setVault} />}
       {page === 'history' && <section className="card history-card">{history.length === 0 ? <div className="history-empty"><Clock3 size={38} /><h3>还没有已结束的任务</h3><p>完成一次解压后，可在这里查看本次会话记录。</p><button className="button primary" onClick={() => navigate('task')}>创建解压任务<ArrowRight size={16} /></button></div> : history.map(item => <div className="history-row" key={item.id}><FileArchive size={23} /><div><strong>{resultLabel(item)}</strong><small>任务 {item.id}</small><p>{item.error || item.message}</p></div>{mode === 'web' && (['completed', 'succeeded', 'success', 'complete'].includes(item.status) || isPartial(item)) && metric(item, 'files_written') > 0 && <a className="button secondary small" href={bridge.resultUrl(item.id)} download><ArrowDownToLine size={16} />下载结果</a>}</div>)}</section>}
       {page === 'help' && <GuidePage mode={mode} />}
+      {mode === 'desktop' && <div className="desktop-close-setting"><label>关闭按钮行为 <select value={desktopClosePreference} onChange={e => { const value = e.target.value as 'ask' | 'hide' | 'quit'; void bridge.setDesktopClosePreference(value).then(() => setDesktopClosePreference(value)).catch(error => setError(errorText(error))); }}><option value="ask">每次询问</option>{desktopTrayAvailable && <option value="hide">隐藏到托盘</option>}<option value="quit">退出轻解</option></select></label></div>}
+      {mode === 'desktop' && closeDialog && <div className="vault-modal-backdrop" role="presentation"><div className="vault-modal" role="dialog" aria-modal="true" aria-label="关闭轻解"><div className="vault-modal-heading"><div><h2>关闭轻解</h2></div><button aria-label="取消关闭" onClick={() => setCloseDialog(false)}><X size={19} /></button></div><div className="vault-modal-actions"><button className="button secondary" onClick={() => void closeChoice('keep')}>继续使用</button>{desktopTrayAvailable && <button className="button primary" onClick={() => void closeChoice('hide')}>隐藏到托盘</button>}<button className="button secondary" onClick={() => void closeChoice('wait')}>退出轻解</button></div><label><input type="checkbox" checked={rememberCloseChoice} onChange={e => setRememberCloseChoice(e.target.checked)} />记住此选择</label></div></div>}
+      {mode === 'desktop' && quitDialog && <div className="vault-modal-backdrop" role="presentation"><div className="vault-modal" role="dialog" aria-modal="true" aria-label="退出运行中的任务"><div className="vault-modal-heading"><div><h2>仍有任务正在处理</h2></div><button aria-label="继续运行" onClick={() => setQuitDialog(false)}><X size={19} /></button></div><p>退出前等待当前操作和队列完成，或停止可取消任务并等待清理结束。</p><div className="vault-modal-actions"><button className="button secondary" onClick={() => void closeChoice('keep')}>继续运行</button>{desktopTrayAvailable && <button className="button secondary" onClick={() => void closeChoice('hide')}>隐藏并继续</button>}<button className="button primary" onClick={() => void closeChoice('wait')}>完成后退出</button><button className="button danger" onClick={() => void closeChoice('cancel')}>停止并退出</button></div></div></div>}
       {confirmDelete && <div className="vault-modal-backdrop" role="presentation"><div className="vault-modal" role="dialog" aria-modal="true" aria-label="确认删除源压缩包"><div className="vault-modal-heading"><div><small>危险操作</small><h2>确认删除源压缩包？</h2></div><button aria-label="关闭弹窗" onClick={() => setConfirmDelete(false)}><X size={19} /></button></div><p className="warning-note">仅完整解压成功后才会删除原始压缩包，此操作不可撤销。请确认源文件已备份。</p><div className="vault-modal-actions"><button className="button secondary" onClick={() => setConfirmDelete(false)}>保留源文件</button><button className="button danger" onClick={() => { update('delete_source', true); setConfirmDelete(false); }}>确认开启删除</button></div></div></div>}
       {saveDialog && <div className="vault-modal-backdrop" role="presentation"><div className="vault-modal" role="dialog" aria-modal="true" aria-label="记住密码"><div className="vault-modal-heading"><div><small>LOCAL PASSWORD VAULT</small><h2>{saveDialog === 'task' ? '记住本次验证成功的密码' : '记住当前密码'}</h2></div><button aria-label="关闭弹窗" onClick={() => setSaveDialog(null)}><X size={19} /></button></div><p className="field-hint">将当前密码保存到本机密码库，可在以后直接选择。</p><div className="vault-modal-actions"><button className="button secondary" onClick={() => setSaveDialog(null)}>取消</button><button className="button primary" onClick={() => void savePassword(saveDialog)}>确认保存</button></div></div></div>}
       <footer className="page-footer"><span><Archive size={14} />轻解 · 让文件整理更轻松</span><span>保留结构，化繁为简。</span></footer>
