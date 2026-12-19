@@ -191,6 +191,10 @@ struct Config {
     nested_min_bytes: u64,
     #[serde(default)]
     compact_dirs: bool,
+    #[serde(default = "default_true")]
+    volume_enabled: bool,
+    #[serde(default = "default_true")]
+    volume_cross_dirs: bool,
     #[serde(default)]
     create_result_folder: bool,
     #[serde(default)]
@@ -260,6 +264,15 @@ fn safe_issue_code(code: &str) -> bool {
             | "NESTED_PASSWORD_ERROR"
             | "ARCHIVE_CORRUPTED"
             | "UNSUPPORTED_FORMAT"
+            | "VOLUME_UNSUPPORTED"
+            | "VOLUME_FIRST_MISSING"
+            | "VOLUME_MISSING"
+            | "VOLUME_AMBIGUOUS"
+            | "VOLUME_INCOMPLETE"
+            | "VOLUME_CHECKSUM_FAILED"
+            | "VOLUME_ACCESS_DENIED"
+            | "PART_MIXED"
+            | "SPLIT_MANIFEST_INVALID"
             | "ACCESS_DENIED"
             | "INPUT_NOT_FOUND"
             | "OUTPUT_NOT_DIRECTORY"
@@ -281,6 +294,13 @@ fn safe_issue_message(code: &str) -> &'static str {
         "NESTED_PASSWORD_ERROR" => "嵌套归档需要不同密码或无法解密",
         "ARCHIVE_CORRUPTED" => "归档文件损坏或不完整",
         "UNSUPPORTED_FORMAT" => "不支持的归档格式",
+        "VOLUME_UNSUPPORTED" => "不支持该原生分卷或加密格式",
+        "VOLUME_FIRST_MISSING" => "分卷缺少首卷",
+        "VOLUME_MISSING" | "VOLUME_INCOMPLETE" => "分卷不完整",
+        "VOLUME_AMBIGUOUS" | "PART_MIXED" => "分卷候选不明确，拒绝混合",
+        "VOLUME_CHECKSUM_FAILED" => "分卷校验失败",
+        "VOLUME_ACCESS_DENIED" => "无法读取分卷",
+        "SPLIT_MANIFEST_INVALID" => "分卷清单无效",
         "ACCESS_DENIED" => "无权访问文件或目录",
         "INPUT_NOT_FOUND" => "输入位置不存在，请检查路径或磁盘连接",
         "OUTPUT_NOT_DIRECTORY" => "输出或临时位置不是目录，请重新选择目录",
@@ -381,7 +401,34 @@ fn sanitize_report(raw: &Value) -> Value {
         "source_count":number("source_count"),"skipped":number("skipped"),"threshold_skipped":number("threshold_skipped"),
         "filtered":number("filtered"),"failures":failures,"error_code":code,"issues":issues,
         "result_root":".","outcome":outcome,"message":message,"outputs":[],
+        "volume_groups":sanitize_volume_groups(raw.get("volume_groups")),
         "password_verified":raw.get("password_verified").and_then(Value::as_bool).unwrap_or(false)})
+}
+fn sanitize_volume_groups(raw: Option<&Value>) -> Vec<Value> {
+    raw.and_then(Value::as_array).into_iter().flatten().filter_map(|group| {
+        let name = group.get("name")?.as_str()?.replace('\\', "/");
+        if !valid_rel(&name) { return None; }
+        let method = match group.get("method").and_then(Value::as_str)? {
+            "rar" => "rar",
+            "splitzip" => "splitzip",
+            "zip" => "zip",
+            "sevenzip" => "sevenzip",
+            "unknown" => "unknown",
+            _ => return None,
+        };
+        let parts = group.get("parts")?.as_array()?;
+        if parts.is_empty() || parts.len() > 256 { return None; }
+        let safe: Option<Vec<String>> = parts.iter().map(|path| {
+            let path = path.as_str()?.replace('\\', "/");
+            valid_rel(&path).then_some(path)
+        }).collect();
+        let mut result = json!({"name":name,"method":method,"parts":safe?,"bytes":group.get("bytes")?.as_u64()?});
+        if let Some(code) = group.get("code").and_then(Value::as_str).filter(|code| safe_issue_code(code)) {
+            result["code"] = json!(code);
+            result["message"] = json!(safe_issue_message(code));
+        }
+        Some(result)
+    }).collect()
 }
 fn valid_rel(s: &str) -> bool {
     let p = PathBuf::from(s);
@@ -655,7 +702,7 @@ async fn submit(State(a): State<App>, mut mp: Multipart) -> Response {
     let msg = if let Some(compress) = compression {
         json!({"op":"compress","id":id,"compress":compress,"output":output})
     } else {
-        json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"layer_passwords":c.layer_passwords,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"})
+        json!({"id":id,"input":input,"output":output,"temp_dir":temp,"password":c.password,"layer_passwords":c.layer_passwords,"overwrite":c.overwrite,"limits":c.limits,"media":c.media,"keep_other":c.keep_other,"nested_min_bytes":c.nested_min_bytes,"compact_dirs":c.compact_dirs,"volume_enabled":c.volume_enabled,"volume_cross_dirs":c.volume_cross_dirs,"create_result_folder":c.create_result_folder,"direct_output":c.direct_output,"delete_source":false,"engine":"auto"})
     };
     let child = match Command::new(&a.worker)
         .stdin(Stdio::piped())
@@ -1355,8 +1402,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
+    fn upload_volume_options_default_enabled_and_reject_local_paths() {
+        let config: Config = serde_json::from_value(json!({})).unwrap();
+        assert!(config.volume_enabled && config.volume_cross_dirs);
+        assert!(!valid_rel("C:/private/a.part01.rar"));
+        assert!(!valid_rel("../private/a.part01.rar"));
+        let config: Config = serde_json::from_value(json!({"volume_enabled":false,"volume_cross_dirs":false})).unwrap();
+        assert!(!config.volume_enabled && !config.volume_cross_dirs);
+    }
+    #[test]
     fn report_allowlist_strips_server_paths_secrets_and_invalid_issue_sources() {
         let raw = json!({"entries":1,"outputs":["C:/private/output.txt"],"result_root":"C:/private", "engine":"secret", "password":"secret-password", "outcome":"partial", "failures":2,
+            "volume_groups":[{"name":"archive.rar","method":"rar","bytes":7,"parts":["a/archive.part01.rar","b/archive.part02.rar"],"message":"C:/private/secret-password"},
+                {"name":"C:/private/file.rar","method":"rar","bytes":7,"parts":["archive.part1.rar"]}],
             "issues":[{"source":"archive.zip","code":"DECRYPTION_FAILED","message":"secret-password C:/private","stage":"C:/private"},
                 {"source":"../escape","code":"WRONG_PASSWORD","message":"secret-password"}], "error_code":"UNSAFE"});
         let safe = sanitize_report(&raw).to_string();
@@ -1369,6 +1427,8 @@ mod tests {
         assert_eq!(safe["failures"], 2);
         assert_eq!(safe["issues"].as_array().unwrap().len(), 1);
         assert_eq!(safe["issues"][0]["stage"], "extract");
+        assert_eq!(safe["volume_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(safe["volume_groups"][0]["parts"][1], "b/archive.part02.rar");
     }
 }
 

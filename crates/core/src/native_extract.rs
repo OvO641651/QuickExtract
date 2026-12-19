@@ -2,7 +2,7 @@
 use crate::{offset_reader::OffsetReader, safe_rel, check_space, write_error, ExtractError};
 use anyhow::{anyhow, Result};
 use sevenz_rust2::{ArchiveReader, Error as SevenError, Password};
-use std::{fs::File, io::Write, path::{Path, PathBuf}};
+use std::{fs::File, io::{Read, Seek, Write}, path::{Path, PathBuf}};
 
 fn classify(error: SevenError, has_password: bool) -> anyhow::Error {
     match error {
@@ -30,8 +30,19 @@ pub(super) fn unpack(
     remaining_bytes: u64,
     remaining_entries: u64,
 ) -> Result<(Vec<(PathBuf, PathBuf)>, u64, bool)> {
-    let secret = password.filter(|s| !s.is_empty());
     let source = OffsetReader::new(File::open(src)?, offset)?;
+    unpack_reader(source, stage, password, remaining_bytes, remaining_entries)
+}
+
+/// Decode an archive from a seekable stream without materializing an archive copy.
+pub(crate) fn unpack_reader<R: Read + Seek>(
+    source: R,
+    stage: &Path,
+    password: Option<&str>,
+    remaining_bytes: u64,
+    remaining_entries: u64,
+) -> Result<(Vec<(PathBuf, PathBuf)>, u64, bool)> {
+    let secret = password.filter(|s| !s.is_empty());
     let mut reader = ArchiveReader::new(source, secret.map(Password::new).unwrap_or_else(Password::empty))
         .map_err(|e| classify(e, secret.is_some()))?;
     let archive = reader.archive();

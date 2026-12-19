@@ -186,6 +186,26 @@ async fn cache_clean_legacy(id: String, confirmation: String, activity: State<'_
     }).await.map_err(|error| error.to_string())?
 }
 #[tauri::command]
+async fn cache_empty_scan(root: String, preview: State<'_, Arc<cache_store::EmptyPreview>>, activity: State<'_, Arc<Activity>>) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let preview = preview.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        cache_store::empty_scan(&preview, &root)
+    }).await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
+async fn cache_empty_clean(ids: Vec<String>, preview: State<'_, Arc<cache_store::EmptyPreview>>, activity: State<'_, Arc<Activity>>) -> Result<Value, String> {
+    activity.reserve()?;
+    let reservation = ActivityGuard(activity.inner().clone());
+    let preview = preview.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _reservation = reservation;
+        cache_store::empty_clean(&preview, &ids)
+    }).await.map_err(|error| error.to_string())?
+}
+#[tauri::command]
 async fn cache_open(id: String, app: tauri::AppHandle) -> Result<(), String> {
     let index = cache_index(&app)?;
     let legacy = cache_legacy()?;
@@ -307,6 +327,13 @@ fn task_request(config: &Value, id: &str, temp_dir: Option<&Path>) -> Result<Val
         "delete_source":config["delete_source"].as_bool().unwrap_or(false),
         "engine":config["engine"].as_str().unwrap_or("auto"),
         "nested_min_bytes":config["nested_min_bytes"].as_u64().unwrap_or(0),
+        "volume_enabled":config["volume_enabled"].as_bool().unwrap_or(true),
+        "volume_cross_dirs":config["volume_cross_dirs"].as_bool().unwrap_or(true),
+        "volume_dirs":config["volume_dirs"].as_array().filter(|v| v.iter().all(Value::is_string)).cloned().unwrap_or_default(),
+        "volume_files":config["volume_files"].as_array().filter(|v| v.iter().all(Value::is_string)).cloned().unwrap_or_default(),
+        "volume_preferred":config["volume_preferred"].as_array().filter(|v| v.iter().all(Value::is_string)).cloned().unwrap_or_default(),
+        "volume_queue_dirs":config["volume_queue_dirs"].as_array().filter(|v| v.iter().all(Value::is_string)).cloned().unwrap_or_default(),
+        "volume_delete_confirmed":config["volume_delete_confirmed"].as_bool().unwrap_or(false),
         "limits": {
             "max_bytes":config["limits"]["max_bytes"].as_u64().unwrap_or(40 * 1024 * 1024 * 1024),
             "max_entries":config["limits"]["max_entries"].as_u64().unwrap_or(20_000),
@@ -938,6 +965,17 @@ mod tests {
         assert!(task_request(&json!({"output_dir":r"C:\output","compress":{"sources":[{"id":"a","path":"relative"}]}}), "id", None).is_err());
         let extraction = task_request(&json!({"input_dir":"input","output_dir":r"C:\output","temp_mode":"output","layer_passwords":["outer","inner"]}), "extract", Some(Path::new(r"C:\cache\task"))).unwrap();
         assert_eq!(extraction["layer_passwords"], json!(["outer", "inner"]));
+        assert_eq!(extraction["volume_queue_dirs"], json!([]));
+        assert_eq!(extraction["volume_cross_dirs"], true);
+        assert_eq!(extraction["volume_enabled"], true);
+        assert_eq!(extraction["volume_delete_confirmed"], false);
+        let options = json!({"input_dir":"input","output_dir":r"C:\output", "volume_enabled":true,
+            "volume_cross_dirs":false,"volume_dirs":["archive"],"volume_files":["part1.7z"],
+            "volume_preferred":["part2.7z"],"volume_queue_dirs":["queue"],"volume_delete_confirmed":true});
+        let extraction = task_request(&options, "extract", Some(Path::new(r"C:\cache\task"))).unwrap();
+        for key in ["volume_enabled", "volume_cross_dirs", "volume_dirs", "volume_files", "volume_preferred", "volume_queue_dirs", "volume_delete_confirmed"] {
+            assert_eq!(extraction[key], options[key]);
+        }
     }
     #[test]
     fn extraction_and_organization_share_reservation() {
@@ -958,6 +996,7 @@ fn main() {
     tauri::Builder::default()
         .manage(Tasks::default())
         .manage(Arc::new(Activity::default()))
+        .manage(Arc::new(cache_store::EmptyPreview::default()))
         .manage(VaultState {
             path: vault_path,
             operation: Mutex::new(()),
@@ -985,6 +1024,8 @@ fn main() {
             cache_list,
             cache_clean,
             cache_clean_legacy,
+            cache_empty_scan,
+            cache_empty_clean,
             cache_open,
             probe_output,
             open_vault_window,

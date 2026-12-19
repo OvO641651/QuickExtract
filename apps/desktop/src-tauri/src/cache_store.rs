@@ -1,4 +1,4 @@
-//! Conservative cache ownership ledger. No path supplied by the UI is ever deleted.
+//! Conservative cache ownership ledger. UI-selected paths require a single-use preview before deletion.
 //! A successful cleanup is deliberately narrower than the set of files a worker can create:
 //! unknown content stays on disk for human inspection, never guessed away.
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,9 @@ use std::{
     os::windows::ffi::OsStringExt,
     os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle},
     path::{Component, Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const ROOT: &str = ".quickextract-cache";
@@ -19,6 +21,186 @@ const TASK_LOCK: &str = "task.lock";
 const WORKER_LOCK: &str = "worker.lock";
 const REPARSE: u32 = 0x400;
 const MAX_RECORD: u64 = 8192;
+// Serializes root creation/removal and preview deletion inside this desktop process.
+static CACHE_OPERATION: Mutex<()> = Mutex::new(());
+const EMPTY_PREVIEW_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_SCAN_DIRS: usize = 100_000;
+const MAX_EMPTY_RESULTS: usize = 2_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RootRecord {
+    path: PathBuf,
+    volume: u32,
+    file_index: u64,
+    created: u64,
+}
+
+struct EmptyCandidate {
+    ancestors: Vec<RootRecord>,
+    target: RootRecord,
+    expires: Instant,
+}
+
+#[derive(Default)]
+pub struct EmptyPreview {
+    candidates: Mutex<HashMap<String, EmptyCandidate>>,
+}
+
+fn directory_record(path: &Path) -> Result<RootRecord, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !directory(&meta) { return Err("缓存目录不是普通目录".into()); }
+    let (volume, file_index) = identity(path)?;
+    Ok(RootRecord { path: path.to_path_buf(), volume, file_index, created: meta.creation_time() })
+}
+
+fn matches_directory(record: &RootRecord) -> Result<(), String> {
+    if checked_directory(&record.path, false)? != record.path { return Err("缓存路径已改变".into()); }
+    let current = directory_record(&record.path)?;
+    if (current.volume, current.file_index, current.created) != (record.volume, record.file_index, record.created) {
+        return Err("缓存目录磁盘身份已改变".into());
+    }
+    Ok(())
+}
+
+fn root_record_path(index: &Path, record: &RootRecord) -> PathBuf {
+    index.join(format!("root-{:08x}-{:016x}-{:016x}.json", record.volume, record.file_index, record.created))
+}
+
+fn read_root_record(path: &Path) -> Result<RootRecord, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !regular(&meta) || meta.len() > MAX_RECORD { return Err("缓存根索引无效".into()); }
+    let mut bytes = Vec::new();
+    File::open(path).map_err(|e| e.to_string())?.take(MAX_RECORD + 1)
+        .read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|_| "缓存根索引格式无效".into())
+}
+
+fn create_root(index: &Path, base: &Path) -> Result<PathBuf, String> {
+    let path = base.join(ROOT);
+    let created = match fs::create_dir(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let path = checked_directory(&path, false)?;
+    if created {
+        let record = directory_record(&path)?;
+        let mut file = exclusive(&root_record_path(index, &record), true)?;
+        file.write_all(&serde_json::to_vec(&record).map_err(|e| e.to_string())?)
+            .and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
+}
+
+fn remove_owned_root(index: &Path, root: &Path) {
+    // An unowned/replaced/nonempty root never turns successful task cleanup into failure.
+    let Ok(current) = directory_record(root) else { return; };
+    let ledger = root_record_path(index, &current);
+    let Ok(stored) = read_root_record(&ledger) else { return; };
+    if stored.path != root || root.file_name().is_none_or(|name| name != ROOT)
+        || matches_directory(&stored).is_err() { return; }
+    // Deny rename/replacement while rechecking. Release only for nonrecursive removal.
+    let Ok(handle) = OpenOptions::new().read(true).share_mode(1 | 2)
+        .custom_flags(0x02000000 | 0x00200000).open(root) else { return; };
+    if file_identity(&handle).ok() != Some((stored.volume, stored.file_index))
+        || matches_directory(&stored).is_err() { return; }
+    drop(handle);
+    if fs::remove_dir(root).is_ok() { let _ = fs::remove_file(ledger); }
+}
+
+fn recover_roots(index: &Path) {
+    let Ok(_guard) = CACHE_OPERATION.lock() else { return; };
+    let Ok(entries) = fs::read_dir(index) else { return; };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("root-") || !name.ends_with(".json") { continue; }
+        let Ok(record) = read_root_record(&entry.path()) else { continue; };
+        if root_record_path(index, &record) != entry.path() { continue; }
+        remove_owned_root(index, &record.path);
+    }
+}
+
+fn empty_directory(path: &Path) -> Result<bool, String> {
+    let mut entries = fs::read_dir(path).map_err(|e| e.to_string())?;
+    Ok(entries.next().transpose().map_err(|e| e.to_string())?.is_none())
+}
+
+fn scan_empty_dirs(root: &Path, out: &mut Vec<PathBuf>, visited: &mut usize, depth: usize) -> Result<(), String> {
+    if *visited >= MAX_SCAN_DIRS || depth > 64 { return Err("历史缓存目录数量或深度过多，请缩小选择范围".into()); }
+    *visited += 1;
+    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_attributes() & REPARSE != 0 || !meta.is_dir() { continue; }
+        if path.file_name().is_some_and(|name| name == ROOT) {
+            if empty_directory(&path)? {
+                if out.len() >= MAX_EMPTY_RESULTS { return Err("空缓存目录数量过多，请缩小选择范围".into()); }
+                out.push(path);
+            }
+            continue;
+        }
+        scan_empty_dirs(&path, out, visited, depth + 1)?;
+    }
+    Ok(())
+}
+
+pub fn empty_scan(preview: &EmptyPreview, root: &str) -> Result<Value, String> {
+    let _guard = CACHE_OPERATION.lock().map_err(|_| "缓存并发锁不可用")?;
+    let selected = PathBuf::from(root);
+    let root = checked_directory(&selected, false)?;
+    if root.parent().is_none() || root.components().count() <= 2 {
+        return Err("请选择普通目录，不能扫描磁盘根目录".into());
+    }
+    let mut paths = Vec::new();
+    scan_empty_dirs(&root, &mut paths, &mut 0, 0)?;
+    let now = Instant::now();
+    let mut candidates = preview.candidates.lock().map_err(|_| "缓存预览暂时不可用")?;
+    candidates.clear(); // Each scan supersedes the previous selection and bounds token storage.
+    let mut result = Vec::with_capacity(paths.len());
+    for path in paths {
+        let id = format!("empty-{}", random_hex()?);
+        let target = directory_record(&path)?;
+        let mut ancestors = Vec::new();
+        let mut current = path.parent().ok_or("缓存预览路径无效")?;
+        loop {
+            if !current.starts_with(&root) { return Err("缓存预览路径越界".into()); }
+            ancestors.push(directory_record(current)?);
+            if current == root { break; }
+            current = current.parent().ok_or("缓存预览路径无效")?;
+        }
+        candidates.insert(id.clone(), EmptyCandidate { ancestors, target, expires: now + EMPTY_PREVIEW_TTL });
+        let display = selected.join(path.strip_prefix(&root).map_err(|_| "缓存预览路径无效")?);
+        result.push(json!({"id":id,"path":display}));
+    }
+    Ok(Value::Array(result))
+}
+
+pub fn empty_clean(preview: &EmptyPreview, ids: &[String]) -> Result<Value, String> {
+    let _guard = CACHE_OPERATION.lock().map_err(|_| "缓存并发锁不可用")?;
+    let now = Instant::now();
+    let mut candidates = preview.candidates.lock().map_err(|_| "缓存预览暂时不可用")?;
+    let mut removed = 0u64;
+    let mut errors = Vec::new();
+    for id in ids {
+        let Some(candidate) = candidates.remove(id) else { errors.push(format!("{id}: 预览 ID 无效或已使用")); continue; };
+        if candidate.expires <= now { errors.push(format!("{id}: 预览已过期")); continue; }
+        if let Err(error) = candidate.ancestors.iter().rev().try_for_each(matches_directory)
+            .and_then(|_| matches_directory(&candidate.target)) {
+            errors.push(format!("{id}: {error}")); continue;
+        }
+        if candidate.target.path.file_name().is_none_or(|name| name != ROOT)
+            || candidate.ancestors.first().is_none_or(|parent| candidate.target.path.parent() != Some(parent.path.as_path()))
+            || !empty_directory(&candidate.target.path).unwrap_or(false) {
+            errors.push(format!("{id}: 目录已变化，拒绝删除")); continue;
+        }
+        match fs::remove_dir(&candidate.target.path) {
+            Ok(()) => removed += 1,
+            Err(error) => errors.push(format!("{id}: {error}")),
+        }
+    }
+    Ok(json!({"removed":removed,"errors":errors}))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -166,12 +348,14 @@ fn write_new(path: &Path, record: &Record) -> Result<(), String> {
 }
 
 pub fn create(index: &Path, base: &Path) -> Result<Lease, String> {
+    let _guard = CACHE_OPERATION.lock().map_err(|_| "缓存并发锁不可用")?;
     let index = checked_directory(index, true)?;
     let base = checked_directory(base, true)?;
     if index.starts_with(&base) || base.starts_with(&index) {
         return Err("缓存索引不能与工作缓存目录交叉".into());
     }
-    let root = checked_directory(&base.join(ROOT), true)?;
+    // create_dir is intentional: an existing same-named directory is never claimed.
+    let root = create_root(&index, &base)?;
     let id = format!("task-{}", random_hex()?);
     let path = root.join(&id);
     fs::create_dir(&path).map_err(|e| e.to_string())?;
@@ -412,6 +596,7 @@ fn clean_legacy_checked(
     Ok(json!({"released_bytes":bytes,"pending_bytes":0,"errors":[]}))
 }
 fn cleanup(index: &Path, _legacy: &Path, id: &str) -> Result<u64, String> {
+    let _guard = CACHE_OPERATION.lock().map_err(|_| "缓存并发锁不可用")?;
     if id.starts_with("legacy:") {
         // Old stages carry neither a desktop nor a worker lock. A file listing alone
         // cannot distinguish a stale stage from a concurrently running old worker.
@@ -430,6 +615,7 @@ fn cleanup(index: &Path, _legacy: &Path, id: &str) -> Result<u64, String> {
     fs::remove_dir(&path).map_err(|e| e.to_string())?;
     // The ledger is removed last: a partial cleanup remains recoverable/visible.
     fs::remove_file(record_path(index, &record.id)).map_err(|e| e.to_string())?;
+    remove_owned_root(index, path.parent().ok_or("缓存根目录无效")?);
     Ok(bytes)
 }
 fn retained_bytes(path: &Path, depth: usize) -> u64 {
@@ -484,6 +670,7 @@ pub fn clean(index: &Path, legacy: &Path, ids: &[String]) -> Result<Value, Strin
 
 pub fn recover(index: &Path) -> Result<Value, String> {
     let index = checked_directory(index, true)?;
+    recover_roots(&index);
     let ids: Vec<String> = fs::read_dir(&index).map_err(|e| e.to_string())?
         .filter_map(|item| item.ok().and_then(|item| {
             let name = item.file_name().to_string_lossy().into_owned();
@@ -523,6 +710,108 @@ mod tests {
     fn sandbox() -> PathBuf {
         let root = std::env::temp_dir().join(format!("qe-cache-test-{}", random_hex().unwrap()));
         fs::create_dir(&root).unwrap(); root
+    }
+    #[test]
+    fn owned_root_is_removed_only_after_last_lease_finishes() {
+        let parent = sandbox(); let base = parent.join("base"); let index = parent.join("index");
+        fs::create_dir(&base).unwrap();
+        let first = create(&index, &base).unwrap();
+        let second = create(&index, &base).unwrap();
+        let cache_root = base.join(ROOT);
+        assert_eq!(first.finish()["errors"], json!([]));
+        assert!(cache_root.exists());
+        assert_eq!(second.finish()["errors"], json!([]));
+        assert!(!cache_root.exists());
+        fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
+    fn preexisting_and_replaced_roots_are_never_claimed() {
+        let parent = sandbox(); let base = parent.join("base"); let index = parent.join("index");
+        fs::create_dir(&base).unwrap();
+        let cache_root = base.join(ROOT);
+        fs::create_dir(&cache_root).unwrap();
+        let first = create(&index, &base).unwrap();
+        assert_eq!(first.finish()["errors"], json!([]));
+        assert!(cache_root.exists());
+        fs::remove_dir(&cache_root).unwrap();
+        let second = create(&index, &base).unwrap();
+        let second_id = second.id.clone();
+        drop(second); // Simulate a process crash: only the persisted ledger remains.
+        fs::rename(&cache_root, base.join("old-cache")).unwrap();
+        fs::create_dir(&cache_root).unwrap();
+        assert_ne!(clean(&index, &base, &[second_id]).unwrap()["errors"], json!([]));
+        assert!(cache_root.exists());
+        assert!(base.join("old-cache").exists());
+        fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
+    fn nonempty_owned_root_stays_and_recover_removes_empty_root() {
+        let parent = sandbox(); let base = parent.join("base"); let index = parent.join("index");
+        fs::create_dir(&base).unwrap();
+        let lease = create(&index, &base).unwrap();
+        let cache_root = base.join(ROOT);
+        fs::write(cache_root.join("user.txt"), "keep").unwrap();
+        assert_eq!(lease.finish()["errors"], json!([]));
+        assert!(cache_root.exists());
+        assert_eq!(fs::read(cache_root.join("user.txt")).unwrap(), b"keep");
+        fs::remove_file(cache_root.join("user.txt")).unwrap();
+        assert_eq!(recover(&index).unwrap()["errors"], json!([]));
+        assert!(!cache_root.exists());
+        fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
+    fn historical_empty_scan_rejects_stale_and_forged_tokens() {
+        let root = sandbox(); let selected = root.join("selected");
+        let target = selected.join("nested").join(ROOT);
+        fs::create_dir_all(&target).unwrap();
+        let preview = EmptyPreview::default();
+        let rows = empty_scan(&preview, selected.to_str().unwrap()).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["path"], json!(target));
+        let id = rows[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(empty_clean(&preview, &["forged".into()]).unwrap()["removed"], 0);
+        fs::write(target.join("new.txt"), "keep").unwrap();
+        assert_eq!(empty_clean(&preview, &[id.clone()]).unwrap()["removed"], 0);
+        assert!(target.exists());
+        assert_eq!(empty_clean(&preview, &[id]).unwrap()["removed"], 0);
+        fs::remove_file(target.join("new.txt")).unwrap();
+        let id = empty_scan(&preview, selected.to_str().unwrap()).unwrap()[0]["id"].as_str().unwrap().to_string();
+        preview.candidates.lock().unwrap().get_mut(&id).unwrap().expires = Instant::now() - Duration::from_secs(1);
+        assert_eq!(empty_clean(&preview, &[id]).unwrap()["removed"], 0);
+        let id = empty_scan(&preview, selected.to_str().unwrap()).unwrap()[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(empty_clean(&preview, &[id]).unwrap()["removed"], 1);
+        assert!(!target.exists());
+        assert!(selected.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn historical_preview_refuses_replaced_directory() {
+        let root = sandbox(); let selected = root.join("selected");
+        let target = selected.join("nested").join(ROOT);
+        fs::create_dir_all(&target).unwrap();
+        let preview = EmptyPreview::default();
+        let id = empty_scan(&preview, selected.to_str().unwrap()).unwrap()[0]["id"].as_str().unwrap().to_string();
+        fs::rename(&target, selected.join("moved-cache")).unwrap();
+        fs::create_dir(&target).unwrap();
+        let result = empty_clean(&preview, &[id]).unwrap();
+        assert_eq!(result["removed"], 0);
+        assert_ne!(result["errors"], json!([]));
+        assert!(target.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn historical_preview_refuses_replaced_ancestor() {
+        let root = sandbox(); let selected = root.join("selected");
+        let target = selected.join("nested").join(ROOT);
+        fs::create_dir_all(&target).unwrap();
+        let preview = EmptyPreview::default();
+        let id = empty_scan(&preview, selected.to_str().unwrap()).unwrap()[0]["id"].as_str().unwrap().to_string();
+        fs::rename(selected.join("nested"), selected.join("old-nested")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let result = empty_clean(&preview, &[id]).unwrap();
+        assert_eq!(result["removed"], 0);
+        assert!(target.exists());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn cannot_clean_unowned_or_active_and_preserves_user_files() {

@@ -16,14 +16,17 @@ export interface TaskConfig {
   create_result_folder: boolean; direct_output: boolean;
   temp_mode: 'auto' | 'output' | 'input' | 'app' | 'system' | 'custom'; temp_dir: string;
   reserve_system_gib: number; reserve_other_gib: number;
+  volume_enabled?: boolean; volume_cross_dirs?: boolean; volume_dirs?: string[]; volume_files?: string[]; volume_preferred?: string[]; volume_queue_dirs?: string[]; volume_delete_confirmed?: boolean;
 }
 export interface CachePlan { path: string; available_bytes: number; output_available_bytes: number; required_bytes: number | null; reserve_bytes: number; same_volume: boolean; warning?: string; ok: boolean }
 export interface CacheEntry { id: string; path: string; bytes: number; files: number; created_ms: number; status: 'active' | 'pending' | 'legacy' | 'blocked'; cleanable: boolean }
 export interface CacheCleanResult { released_bytes: number; pending_bytes: number; errors: string[] }
+export interface CacheEmptyCandidate { id: string; path: string }
 export type CacheSettings = Pick<TaskConfig, 'input_dir' | 'output_dir' | 'temp_mode' | 'temp_dir' | 'reserve_system_gib' | 'reserve_other_gib'>;
 export interface TaskIssue { source?: string; code?: string; message?: string; stage?: string }
 export interface TaskReport extends Record<string, unknown> {
   error_code?: string; issues?: TaskIssue[]; message?: string;
+  volume_groups?: { name: string; parts: string[]; method: string; bytes: number; code?: string; message?: string }[];
   failures?: number | string[] | TaskIssue[];
   outcome?: string; files_written?: number; outputs?: unknown[];
 }
@@ -70,6 +73,14 @@ export function createBridge(mode: Mode) {
       if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可管理本机缓存'));
       return invoke('cache_list');
     },
+    cacheEmptyScan(root: string): Promise<CacheEmptyCandidate[]> {
+      if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可扫描本机空缓存'));
+      return invoke('cache_empty_scan', { root });
+    },
+    cacheEmptyClean(ids: string[]): Promise<{ removed: number; errors: string[] }> {
+      if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可清理本机空缓存'));
+      return invoke('cache_empty_clean', { ids });
+    },
     cacheClean(ids: string[]): Promise<CacheCleanResult> {
       if (mode !== 'desktop') return Promise.reject(new Error('网页模式不可清理本机缓存'));
       return invoke('cache_clean', { ids });
@@ -92,8 +103,9 @@ export function createBridge(mode: Mode) {
     },
     async start(config: TaskConfig, files: File[]): Promise<TaskSnapshot> {
       let result: TaskSnapshot | string | { task_id: string };
-      const { media_only, max_depth, max_files, max_bytes, ...settings } = config;
-      const wireConfig = { ...settings, ...(mode === 'web' ? { input_dir: '', output_dir: '', temp_mode: 'auto', temp_dir: '' } : {}), keep_other: !media_only, limits: { max_depth, max_entries: max_files, max_bytes } };
+      const { media_only, max_depth, max_files, max_bytes, volume_dirs, volume_files, volume_preferred, volume_queue_dirs, volume_delete_confirmed, ...settings } = config;
+      const volumePaths = mode === 'desktop' ? { volume_dirs, volume_files, volume_preferred, volume_queue_dirs, volume_delete_confirmed } : {};
+      const wireConfig = { ...settings, ...volumePaths, ...(mode === 'web' ? { input_dir: '', output_dir: '', temp_mode: 'auto', temp_dir: '' } : {}), keep_other: !media_only, limits: { max_depth, max_entries: max_files, max_bytes } };
       if (mode === 'desktop') result = await invoke('start_task', { config: wireConfig });
       else {
         const form = new FormData();

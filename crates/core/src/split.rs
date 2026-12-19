@@ -16,24 +16,24 @@ const SCHEME: &str = "numbered-001";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     schema_version: u32,
     scheme: String,
     set_id: String,
-    archive_name: String,
-    archive_format: String,
+    pub(crate) archive_name: String,
+    pub(crate) archive_format: String,
     part_bytes: u64,
     total_bytes: u64,
-    part_count: usize,
-    parts: Vec<Part>,
+    pub(crate) part_count: usize,
+    pub(crate) parts: Vec<Part>,
     archive_sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Part {
-    name: String,
-    index: usize,
+pub(crate) struct Part {
+    pub(crate) name: String,
+    pub(crate) index: usize,
     bytes: u64,
     sha256: String,
 }
@@ -159,6 +159,36 @@ fn load_manifest(path: &Path) -> Result<Manifest> {
         .context("SPLIT_MANIFEST_INVALID: cannot parse manifest")?;
     validate(&manifest, path)?;
     Ok(manifest)
+}
+
+/// Read a supplied manifest; the logical name is checked independently of its staged filename.
+pub(crate) fn load_logical_manifest(physical: &Path, logical: &Path) -> Result<Manifest> {
+    ordinary_file(physical)?;
+    let file = File::open(physical)?;
+    if file.metadata()?.len() > MAX_MANIFEST { bail!("SPLIT_MANIFEST_INVALID: manifest too large"); }
+    let manifest: Manifest = serde_json::from_reader(file)
+        .context("SPLIT_MANIFEST_INVALID: cannot parse manifest")?;
+    validate(&manifest, logical)?;
+    Ok(manifest)
+}
+
+/// Validate an explicit selection against the manifest, without discovering any other files.
+/// This is safe for staged members of a nested archive in different directories.
+pub(crate) fn verify_selected_part(manifest: &Manifest, index: usize, path: &Path) -> Result<()> {
+    let part = manifest.parts.get(index.checked_sub(1).ok_or_else(|| anyhow!("PART_MISSING: invalid index"))?)
+        .ok_or_else(|| anyhow!("PART_MISSING: missing part {index}"))?;
+    ordinary_file(path)?;
+    let mut source = BufReader::new(File::open(path)?);
+    if source.get_ref().metadata()?.len() != part.bytes { bail!("PART_CORRUPTED: wrong volume length: {}", part.name); }
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 { break; }
+        digest.update(&buffer[..read]);
+    }
+    if hex_digest(&digest.finalize()) != part.sha256 { bail!("PART_MIXED: volume differs from manifest: {}", part.name); }
+    Ok(())
 }
 
 /// Enumerate the protected source group in manifest order (manifest first).
@@ -287,6 +317,19 @@ pub fn restore(input: &Path, private_dir: &Path) -> Result<PathBuf> {
             }
         }
     }
+    let selected: Vec<PathBuf> = manifest.parts.iter().map(|part| parent.join(&part.name)).collect();
+    restore_selected_manifest(&manifest, &selected, private_dir)
+}
+
+/// Restore supplied cross-directory volumes only after validating the supplied manifest.
+/// No source path is constructed from manifest contents; callers must supply every part in order.
+pub(crate) fn restore_paths(manifest_physical: &Path, manifest_logical: &Path, parts: &[PathBuf], private_dir: &Path) -> Result<PathBuf> {
+    let manifest = load_logical_manifest(manifest_physical, manifest_logical)?;
+    if parts.len() != manifest.part_count { bail!("PART_MISSING: expected {} supplied volumes", manifest.part_count); }
+    restore_selected_manifest(&manifest, parts, private_dir)
+}
+
+fn restore_selected_manifest(manifest: &Manifest, selected: &[PathBuf], private_dir: &Path) -> Result<PathBuf> {
     if !fs::symlink_metadata(private_dir)?.file_type().is_dir() || fs::read_dir(private_dir)?.next().is_some() {
         bail!("OUTPUT_CONFLICT: private staging directory must be real and empty");
     }
@@ -299,9 +342,8 @@ pub fn restore(input: &Path, private_dir: &Path) -> Result<PathBuf> {
         let mut magic = Vec::with_capacity(6);
         let mut total = 0u64;
         let mut buffer = [0u8; 64 * 1024];
-        for part in &manifest.parts {
-            let path = parent.join(&part.name);
-            ordinary_file(&path).with_context(|| format!("PART_MISSING: {}", part.name))?;
+        for (part, path) in manifest.parts.iter().zip(selected) {
+            ordinary_file(path).with_context(|| format!("PART_MISSING: {}", part.name))?;
             let mut source = BufReader::new(File::open(&path)?);
             if source.get_ref().metadata()?.len() != part.bytes {
                 bail!("PART_CORRUPTED: wrong volume length: {}", part.name);

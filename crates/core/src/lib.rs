@@ -5,6 +5,9 @@ pub mod compress;
 pub mod split;
 mod native_extract;
 mod offset_reader;
+mod volume;
+mod volume_reader;
+mod native_volumes;
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -55,6 +58,15 @@ fn issue_message(code: &str) -> &'static str {
         "FILE_IN_USE" => "文件正在被使用",
         "ENGINE_MISSING" => "解压引擎不可用",
         "RESOURCE_LIMIT" => "超过解压资源限制",
+        "VOLUME_FIRST_MISSING" => "分卷缺少首卷",
+        "VOLUME_MISSING" => "分卷不完整，缺少必要卷",
+        "VOLUME_AMBIGUOUS" => "分卷候选不明确，拒绝混合",
+        "VOLUME_UNSUPPORTED" => "分卷格式不支持",
+        "VOLUME_INCOMPLETE" => "分卷不完整或读取中断",
+        "VOLUME_CHECKSUM_FAILED" => "分卷校验失败",
+        "VOLUME_ACCESS_DENIED" => "无法读取分卷",
+        "PART_MIXED" => "分卷与清单不匹配",
+        "SPLIT_MANIFEST_INVALID" => "分卷清单无效",
         _ => "解压失败，请检查文件和选项",
     }
 }
@@ -87,6 +99,10 @@ fn error_code(error: &anyhow::Error) -> &'static str {
                 return "ACCESS_DENIED";
             }
         }
+    }
+    let text = format!("{error:#}");
+    for code in ["SPLIT_MANIFEST_INVALID", "PART_MIXED", "PART_MISSING", "PART_CORRUPTED"] {
+        if text.contains(code) { return code; }
     }
     "UNKNOWN_ERROR"
 }
@@ -226,6 +242,20 @@ pub struct Request {
     /// If set, unpack temporary files on this volume before committing to output.
     #[serde(default)]
     pub temp_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub volume_enabled: bool,
+    #[serde(default = "default_true")]
+    pub volume_cross_dirs: bool,
+    #[serde(default)]
+    pub volume_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub volume_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub volume_preferred: Vec<PathBuf>,
+    #[serde(default)]
+    pub volume_queue_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub volume_delete_confirmed: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Report {
@@ -245,6 +275,8 @@ pub struct Report {
     pub password_verified: bool,
     pub error_code: Option<String>,
     pub issues: Vec<Issue>,
+    #[serde(default)]
+    pub volume_groups: Vec<serde_json::Value>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -1066,6 +1098,80 @@ fn move_same_volume(source: &Path, target: &Path, overwrite: bool) -> std::io::R
     fs::rename(source, target)
 }
 
+fn ordinary_volume_directory(path: &Path) -> bool {
+    path.ancestors().filter(|ancestor| !ancestor.as_os_str().is_empty()).all(|ancestor| {
+        fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+    })
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct VolumeFileTime { low: u32, high: u32 }
+
+#[cfg(windows)]
+#[repr(C)]
+struct VolumeHandleInfo {
+    attributes: u32,
+    creation: VolumeFileTime,
+    access: VolumeFileTime,
+    write: VolumeFileTime,
+    volume: u32,
+    high_size: u32,
+    low_size: u32,
+    links: u32,
+    high_index: u32,
+    low_index: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut VolumeHandleInfo) -> i32;
+}
+
+#[cfg(windows)]
+fn volume_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let file = File::open(path).ok()?;
+    let mut info = std::mem::MaybeUninit::<VolumeHandleInfo>::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((u64::from(info.volume), (u64::from(info.high_index) << 32) | u64::from(info.low_index)))
+}
+
+#[cfg(windows)]
+fn same_volume_paths(paths: &[&Path]) -> bool {
+    let Some((serial, _)) = paths.first().and_then(|path| volume_file_identity(path)) else { return false; };
+    paths.iter().all(|path| volume_file_identity(path).is_some_and(|(volume, _)| volume == serial))
+}
+
+#[cfg(not(windows))]
+fn volume_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(windows))]
+fn same_volume_paths(paths: &[&Path]) -> bool {
+    let Some((device, _)) = paths.first().and_then(|path| volume_file_identity(path)) else { return false; };
+    paths.iter().all(|path| volume_file_identity(path).is_some_and(|(volume, _)| volume == device))
+}
+
+fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 { break; }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 fn checksum(path: &Path) -> Result<(u64, u32)> {
     let mut file =
         File::open(path).map_err(|error| output_io_error("读取待提交文件", path, error))?;
@@ -1258,11 +1364,22 @@ fn extract_zip_archive(
     report: &mut Report,
     protected: &[PathBuf],
 ) -> Result<()> {
+    extract_zip_reader(File::open(src)?, dest, req, depth, report, protected)
+}
+
+fn extract_zip_reader<R: Read + Seek>(
+    reader: R,
+    dest: &Path,
+    req: &Request,
+    depth: u32,
+    report: &mut Report,
+    protected: &[PathBuf],
+) -> Result<()> {
     if depth >= req.limits.max_depth {
         return Err(ExtractError("RESOURCE_LIMIT").into());
     }
     checked_directory(dest)?;
-    let mut archive = ZipArchive::new(File::open(src)?)?;
+    let mut archive = ZipArchive::new(reader)?;
     report.archive_count += 1;
     let stage = staging_dir(req, dest, ".quickextract-")?;
     let declared = (0..archive.len()).try_fold(0u64, |sum, index| {
@@ -1350,13 +1467,140 @@ fn deliver_staged_files(
     report: &mut Report,
     protected: &[PathBuf],
 ) -> Result<()> {
-    for (staged, rel) in files {
+    let groups = if req.volume_enabled {
+        volume::plan(files, req.volume_cross_dirs, &req.volume_preferred)
+    } else {
+        Vec::new()
+    };
+    let mut consumed = std::collections::HashSet::new();
+    let mut group_failure = None;
+    for group in &groups {
+        consumed.extend(group.indices.iter().copied());
+        let out = dest.join(&group.parent).join(&group.name);
+        let result = extract_volume_group(group, files, &out, req, depth + 1, report, protected);
+        record_volume_group(group, files, report, &result);
+        if let Err(error) = result {
+            if group_failure.is_none() { group_failure = Some(error); }
+        }
+    }
+    for (index, (staged, rel)) in files.iter().enumerate() {
+        if consumed.contains(&index) { continue; }
         let out = dest.join(rel);
         if let Some(parent) = out.parent() {
             checked_directory(parent)?;
         }
-        process_extracted_file(staged, &out, req, depth, report, protected)?;
+        if let Err(error) = process_extracted_file(staged, &out, req, depth, report, protected) {
+            if group_failure.is_none() { group_failure = Some(error); }
+        }
     }
+    group_failure.map_or(Ok(()), Err)
+}
+
+fn record_volume_group(group: &volume::Group, files: &[(PathBuf, PathBuf)], report: &mut Report, result: &Result<()>) {
+    let code = result.as_ref().err().map(error_code);
+    let message = code.map(|code| {
+        group.error.as_ref().map(|(_, detail)| {
+            let detail = detail.replace(['\r', '\n'], " ");
+            format!("{}：{}", issue_message(code), detail.chars().take(160).collect::<String>())
+        }).unwrap_or_else(|| issue_message(code).to_owned())
+    });
+    let parts: Vec<_> = group.parts.iter().map(|&index| public_path(&files[index].1)).collect();
+    report.volume_groups.push(serde_json::json!({
+        "name": group.name, "parts": parts, "method": format!("{:?}", group.kind).to_ascii_lowercase(),
+        "bytes": group.parts.iter().filter_map(|&index| fs::metadata(&files[index].0).ok().map(|meta| meta.len())).sum::<u64>(),
+        "code": code, "message": message,
+    }));
+}
+
+fn extract_volume_group(
+    group: &volume::Group,
+    files: &[(PathBuf, PathBuf)],
+    dest: &Path,
+    req: &Request,
+    depth: u32,
+    report: &mut Report,
+    protected: &[PathBuf],
+) -> Result<()> {
+    if depth >= req.limits.max_depth { return Err(ExtractError("RESOURCE_LIMIT").into()); }
+    if let Some((code, detail)) = &group.error {
+        return Err(anyhow::Error::new(ExtractError(code)).context(detail.clone()));
+    }
+    let paths: Vec<_> = group.parts.iter().map(|&index| files[index].0.clone()).collect();
+    let names: Vec<_> = group.parts.iter().map(|&index| files[index].1.clone()).collect();
+    // Decode into a private stage before any result is visible. Nested archives
+    // use the group's depth, not the physical part count.
+    let parent = dest.parent().ok_or_else(|| anyhow!("invalid volume output path"))?;
+    let stage = staging_dir(req, parent, ".quickextract-volume-")?;
+    let mut staged_report = Report {
+        bytes: report.bytes, entries: report.entries, ..Default::default()
+    };
+    let extracted = stage.path().join("result");
+    checked_directory(&extracted)?;
+    if let Some(&manifest_index) = group.indices.iter().find(|&&index| {
+        files[index].1.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".qesplit.json"))
+    }) {
+        let restored = stage.path().join("restored");
+        checked_directory(&restored)?;
+        let archive = split::restore_paths(&files[manifest_index].0, &files[manifest_index].1, &paths, &restored)?;
+        let operation = extract_archive(&archive, &extracted, req, depth, &mut staged_report, protected);
+        if operation.is_err() { report.volume_groups.extend(staged_report.volume_groups.clone()); }
+        operation?;
+    } else { match group.kind {
+        volume::Kind::SevenZip => {
+            let mut reader = volume_reader::VolumeReader::open(&paths)?;
+            reader.validate_7z()?;
+            let (items, size, verified) = native_extract::unpack_reader(
+                reader, stage.path(), password_at_depth(req, depth),
+                req.limits.max_bytes.saturating_sub(report.bytes),
+                req.limits.max_entries.saturating_sub(report.entries),
+            )?;
+            staged_report.archive_count += 1;
+            staged_report.bytes = staged_report.bytes.checked_add(size).ok_or(ExtractError("RESOURCE_LIMIT"))?;
+            staged_report.password_verified |= verified;
+            staged_report.engine = "rust-zip+sevenz-rust2".into();
+            let delivered = deliver_staged_files(&items, &extracted, req, depth, &mut staged_report, protected);
+            if delivered.is_err() { report.volume_groups.extend(staged_report.volume_groups.clone()); }
+            delivered?;
+        }
+        volume::Kind::Zip => {
+            let reader = volume_reader::VolumeReader::open(&paths)?;
+            let operation = extract_zip_reader(reader, &extracted, req, depth, &mut staged_report, protected);
+            if operation.is_err() { report.volume_groups.extend(staged_report.volume_groups.clone()); }
+            operation?;
+        }
+        volume::Kind::Rar | volume::Kind::SplitZip => {
+            let (items, size, verified) = native_volumes::unpack(&paths, &names, stage.path(), password_at_depth(req, depth),
+                req.limits.max_bytes.saturating_sub(report.bytes), req.limits.max_entries.saturating_sub(report.entries))?;
+            staged_report.archive_count += 1;
+            staged_report.bytes = staged_report.bytes.checked_add(size).ok_or(ExtractError("RESOURCE_LIMIT"))?;
+            staged_report.password_verified |= verified;
+            let delivered = deliver_staged_files(&items, &extracted, req, depth, &mut staged_report, protected);
+            if delivered.is_err() { report.volume_groups.extend(staged_report.volume_groups.clone()); }
+            delivered?;
+        }
+        volume::Kind::Unknown => return Err(ExtractError("VOLUME_UNSUPPORTED").into()),
+    } }
+    let stage_root = resolved_path(&extracted)?;
+    let outputs: Vec<_> = staged_report.outputs.iter().map(|output| {
+        let output = resolved_path(Path::new(output))?;
+        Ok(output.strip_prefix(&stage_root).map_err(|_| anyhow!("invalid staged volume path"))?.to_path_buf())
+    }).collect::<Result<_>>()?;
+    for relative in outputs {
+        let source = extracted.join(&relative);
+        let target = dest.join(&relative);
+        if target.exists() && !req.overwrite { report.skipped += 1; continue; }
+        commit_file(&source, &target, req.overwrite, protected)?;
+        report.outputs.push(public_path(&target));
+        report.entries += 1;
+    }
+    report.bytes = staged_report.bytes;
+    report.archive_count += staged_report.archive_count;
+    report.skipped += staged_report.skipped;
+    report.filtered += staged_report.filtered;
+    report.threshold_skipped += staged_report.threshold_skipped;
+    report.password_verified |= staged_report.password_verified;
+    report.volume_groups.extend(staged_report.volume_groups);
+    if !staged_report.engine.is_empty() { report.engine = staged_report.engine; }
     Ok(())
 }
 
@@ -1531,6 +1775,7 @@ fn extract_compact_archive(
         ..Default::default()
     };
     let extraction = extract_archive(src, &stage_dest, req, 0, &mut staged_report, protected);
+    report.volume_groups.extend(staged_report.volume_groups.clone());
     let files: Vec<PathBuf> = staged_report
         .outputs
         .iter()
@@ -1586,6 +1831,46 @@ fn extract_compact_archive(
     extraction
 }
 
+fn extract_compact_volume_group(
+    group: &volume::Group,
+    candidates: &[(PathBuf, PathBuf)],
+    dest: &Path,
+    req: &Request,
+    report: &mut Report,
+    protected: &[PathBuf],
+) -> Result<()> {
+    let base = dest.parent().unwrap_or(dest);
+    let stage = staging_dir(req, base, ".quickextract-compact-")?;
+    let stage_dest = stage.path().join("result");
+    let mut staged_report = Report { bytes: report.bytes, entries: report.entries, ..Default::default() };
+    let operation = extract_volume_group(group, candidates, &stage_dest, req, 0, &mut staged_report, protected);
+    report.volume_groups.extend(staged_report.volume_groups.clone());
+    operation?;
+    let root = resolved_path(&stage_dest)?;
+    let files: Vec<_> = staged_report.outputs.iter().map(|output| {
+        let path = resolved_path(Path::new(output))?;
+        Ok(path.strip_prefix(&root).map_err(|_| anyhow!("invalid compact volume result"))?.to_path_buf())
+    }).collect::<Result<_>>()?;
+    let targets = organize::compact_paths(&files, false);
+    let mut reserved = std::collections::HashSet::new();
+    for (file, target) in files.iter().zip(targets) {
+        let target = if reserved.insert(target.clone()) { target } else { file.clone() };
+        let output = dest.join(target);
+        if output.exists() && !req.overwrite { report.skipped += 1; continue; }
+        commit_file(&stage_dest.join(file), &output, req.overwrite, protected)?;
+        report.outputs.push(public_path(&output));
+        report.entries += 1;
+    }
+    report.bytes = staged_report.bytes;
+    report.archive_count += staged_report.archive_count;
+    report.skipped += staged_report.skipped;
+    report.filtered += staged_report.filtered;
+    report.threshold_skipped += staged_report.threshold_skipped;
+    report.password_verified |= staged_report.password_verified;
+    if !staged_report.engine.is_empty() { report.engine = staged_report.engine; }
+    Ok(())
+}
+
 fn extract_archive(
     src: &Path,
     dest: &Path,
@@ -1628,7 +1913,9 @@ fn extract_split_group(
         entries: report.entries,
         ..Default::default()
     };
-    extract_archive(&archive, &extracted_dir, req, 0, &mut staged_report, protected)?;
+    let extraction = extract_archive(&archive, &extracted_dir, req, 0, &mut staged_report, protected);
+    report.volume_groups.extend(staged_report.volume_groups.clone());
+    extraction?;
     let stage_canonical = resolved_path(&extracted_dir)?;
     let files: Vec<PathBuf> = staged_report.outputs.iter().map(|name| {
         resolved_path(Path::new(name))?.strip_prefix(&stage_canonical)
@@ -1715,7 +2002,9 @@ fn extract_inner(req: &Request) -> Result<Report> {
     } else {
         None
     };
-    let sources: Vec<PathBuf> = if input_is_dir {
+    let mut volume_candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut groups_by_source: std::collections::HashMap<PathBuf, volume::Group> = std::collections::HashMap::new();
+    let mut sources: Vec<PathBuf> = if input_is_dir {
         let mut found = Vec::new();
         let mut seen_manifests = std::collections::HashSet::new();
         for entry in WalkDir::new(&input_canonical)
@@ -1747,6 +2036,15 @@ fn extract_inner(req: &Request) -> Result<Report> {
                 continue;
             }
             if metadata.is_file() {
+                let logical = path.strip_prefix(&input_canonical)?.to_path_buf();
+                if req.volume_enabled {
+                    if generated.iter().any(|record| {
+                        path.strip_prefix(&result_root).ok().is_some_and(|rel| {
+                            public_path(rel).replace('\\', "/") == record.path && generated_archive_matches(path, record)
+                        })
+                    }) { continue; }
+                    volume_candidates.push((path.to_path_buf(), logical));
+                }
                 if let Some(manifest) = split::manifest_for(path) {
                     if seen_manifests.insert(manifest.clone()) {
                         found.push(manifest);
@@ -1768,15 +2066,85 @@ fn extract_inner(req: &Request) -> Result<Report> {
         }
         found
     } else {
+        if req.volume_enabled {
+            let parent = input_canonical.parent().ok_or_else(|| anyhow!("input has no parent"))?;
+            for entry in fs::read_dir(parent)? {
+                let path = entry?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if metadata.is_file() && !is_link(&metadata) {
+                    if let Some(name) = path.file_name() {
+                        volume_candidates.push((path.clone(), PathBuf::from(name)));
+                    }
+                }
+            }
+        }
         if let Some(manifest) = split::manifest_for(&input_canonical) {
             vec![manifest]
         } else {
-            if bare_numbered_volume(&input_canonical) || detect_archive(&input_canonical)?.is_none() {
+            if !req.volume_enabled && (bare_numbered_volume(&input_canonical) || detect_archive(&input_canonical)?.is_none()) {
                 return Err(anyhow!("input is not a supported archive or a complete volume group"));
             }
             vec![input_canonical.clone()]
         }
     };
+    if req.volume_enabled {
+        // Additional search paths contribute read-only candidates, never a new top-level source.
+        for path in &req.volume_files {
+            if let Ok(metadata) = fs::symlink_metadata(path) {
+                if metadata.is_file() && !is_link(&metadata) {
+                    if let Some(name) = path.file_name() {
+                        volume_candidates.push((path.clone(), PathBuf::from(name)));
+                    }
+                }
+            }
+        }
+        for directory in req.volume_dirs.iter().chain(&req.volume_queue_dirs) {
+            if !directory.is_dir() || directory.parent().is_none() || directory.parent() == Some(directory.as_path()) {
+                continue;
+            }
+            if is_result_marker_dir(directory) { continue; }
+            for entry in WalkDir::new(directory).follow_links(false).max_depth(8).into_iter().filter_entry(|entry| {
+                !entry.file_type().is_dir() || (!is_result_marker_dir(entry.path())
+                    && entry.file_name() != ".quickextract-cache"
+                    && req.temp_dir.as_ref().is_none_or(|temp| !entry.path().starts_with(temp)))
+            }) {
+                let entry = entry?;
+                if entry.file_type().is_file() && !is_link(&fs::symlink_metadata(entry.path())?) {
+                    let rel = entry.path().strip_prefix(directory)?.to_path_buf();
+                    volume_candidates.push((entry.path().to_path_buf(), rel));
+                }
+            }
+        }
+        let mut assigned = std::collections::HashSet::new();
+        for group in volume::plan(&volume_candidates, req.volume_cross_dirs, &req.volume_preferred) {
+            if group.parts.len() == 1 && group.indices.len() == 1
+                && detect_archive(&volume_candidates[group.parts[0]].0)?.is_some()
+                && !bare_numbered_volume(&volume_candidates[group.parts[0]].0) {
+                continue;
+            }
+            let first = group.indices.iter().find(|&&index| {
+                volume_candidates[index].1.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".qesplit.json"))
+            }).or_else(|| group.parts.first());
+            let owner = if input_is_dir {
+                first.map(|&index| volume_candidates[index].0.clone())
+            } else if group.indices.iter().any(|&index| volume_candidates[index].0 == input_canonical) {
+                Some(input_canonical.clone())
+            } else { None };
+            if let Some(owner) = owner {
+                if input_is_dir && !owner.starts_with(&input_canonical) { continue; }
+                for &index in &group.indices { assigned.insert(volume_candidates[index].0.clone()); }
+                groups_by_source.insert(owner, group);
+            }
+        }
+        sources.retain(|src| !assigned.contains(src) || groups_by_source.contains_key(src));
+        for owner in groups_by_source.keys() {
+            if !sources.contains(owner) { sources.push(owner.clone()); }
+        }
+        if !input_is_dir && !groups_by_source.contains_key(&input_canonical) && split::manifest_for(&input_canonical).is_none()
+            && (bare_numbered_volume(&input_canonical) || detect_archive(&input_canonical)?.is_none()) {
+            return Err(anyhow!("input is not a supported archive or a complete volume group"));
+        }
+    }
     let mut report = Report {
         engine: "rust-zip".into(),
         result_root: public_path(&result_root),
@@ -1831,6 +2199,11 @@ fn extract_inner(req: &Request) -> Result<Report> {
         }
     }
     let mut protected: Vec<PathBuf> = sources.iter().map(|source| resolved_path(source)).collect::<Result<_>>()?;
+    for group in groups_by_source.values() {
+        for &index in &group.indices {
+            protected.push(resolved_path(&volume_candidates[index].0)?);
+        }
+    }
     for source in &sources {
         if split::manifest_for(source).is_some() {
             // Missing/tampered members fail as an issue for this group, never
@@ -1841,6 +2214,7 @@ fn extract_inner(req: &Request) -> Result<Report> {
         }
     }
     let mut sources_to_delete = Vec::new();
+    let mut group_sources_to_delete: Vec<Vec<(PathBuf, u64, Option<std::time::SystemTime>, [u8; 32], (u64, u64))>> = Vec::new();
     let mut generated_records = generated;
     for src in sources {
         let rel = if input_is_dir {
@@ -1855,10 +2229,18 @@ fn extract_inner(req: &Request) -> Result<Report> {
         let dest = if req.direct_output {
             result_root.clone()
         } else {
-            let parent = rel.parent().unwrap_or(Path::new(""));
-            let stem = rel.file_name().and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".qesplit.json"))
-                .map(OsString::from)
+            let group = groups_by_source.get(&src);
+            let parent = group.map(|group| group.parent.as_path()).unwrap_or_else(|| rel.parent().unwrap_or(Path::new("")));
+            let stem = group.map(|group| {
+                    if group.indices.iter().any(|&index| volume_candidates[index].1.to_string_lossy().ends_with(".qesplit.json")) {
+                        OsString::from(&group.name)
+                    } else {
+                        Path::new(&group.name).file_stem().map(OsString::from).unwrap_or_else(|| OsString::from(&group.name))
+                    }
+                })
+                .or_else(|| rel.file_name().and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(".qesplit.json"))
+                    .map(OsString::from))
                 .or_else(|| rel.file_stem().map(|name| name.to_os_string()))
                 .ok_or_else(|| anyhow!("invalid source name"))?;
             branch_destination(&result_root, &parent.join(stem))?
@@ -1876,8 +2258,16 @@ fn extract_inner(req: &Request) -> Result<Report> {
         let before_time = before.modified().ok();
         let skipped_before = report.skipped;
         let outputs_before = report.outputs.len();
-        let split_group = split::manifest_for(&src).is_some();
-        let operation = if split_group {
+        let split_group = split::manifest_for(&src).is_some() && !groups_by_source.contains_key(&src);
+        let operation = if let Some(group) = groups_by_source.get(&src) {
+            let result = if req.compact_dirs {
+                extract_compact_volume_group(group, &volume_candidates, &dest, req, &mut report, &protected)
+            } else {
+                extract_volume_group(group, &volume_candidates, &dest, req, 0, &mut report, &protected)
+            };
+            record_volume_group(group, &volume_candidates, &mut report, &result);
+            result
+        } else if split_group {
             extract_split_group(&src, &dest, req, &mut report, &protected)
         } else if req.compact_dirs {
             extract_compact_archive(&src, &dest, req, &mut report, &protected)
@@ -1921,7 +2311,11 @@ fn extract_inner(req: &Request) -> Result<Report> {
             report.issues.push(Issue {
                 source: public_path(&rel),
                 code: code.into(),
-                message: issue_message(code).into(),
+                message: if code.starts_with("VOLUME_") || code == "PART_MIXED" || code == "SPLIT_MANIFEST_INVALID" {
+                    groups_by_source.get(&src).and_then(|group| group.error.as_ref().map(|(_, detail)|
+                        format!("{}：{detail}", issue_message(code))))
+                        .unwrap_or_else(|| issue_message(code).into())
+                } else { issue_message(code).into() },
                 stage: "extract".into(),
             });
             continue;
@@ -1929,8 +2323,53 @@ fn extract_inner(req: &Request) -> Result<Report> {
         let unchanged = fs::metadata(&src)
             .map(|metadata| metadata.len() == before_len && metadata.modified().ok() == before_time)
             .unwrap_or(false);
+        // Only a confirmed, unshared group wholly inside the selected input can
+        // be deleted. Verify every member again before removing any of them.
+        if req.delete_source && req.volume_delete_confirmed && report.skipped == skipped_before
+            && report.outputs.len() > outputs_before {
+            if let Some(group) = groups_by_source.get(&src) {
+                let paths: Vec<_> = group.indices.iter().map(|&index| &volume_candidates[index].0).collect();
+                let selected: std::collections::HashSet<_> = group.parts.iter().copied().collect();
+                let consumed: std::collections::HashSet<_> = group.indices.iter().copied().collect();
+                let exact = selected.len() == group.parts.len() && selected == consumed
+                    && group.error.is_none();
+                let unique = paths.iter().collect::<std::collections::HashSet<_>>().len() == paths.len();
+                let locally_owned = paths.iter().all(|path| {
+                    if input_is_dir { path.starts_with(&input_canonical) }
+                    else { *path == &input_canonical }
+                });
+                let unshared = groups_by_source.values().all(|other| {
+                    std::ptr::eq(other, group) || other.indices.iter().all(|index| !group.indices.contains(index))
+                });
+                let manually_mixed = req.volume_preferred.iter().any(|candidate| {
+                    paths.iter().any(|path| *path == candidate)
+                });
+                let candidate_duplicates = group.parts.iter().any(|&index| {
+                    let name = volume_candidates[index].1.file_name();
+                    volume_candidates.iter().filter(|(_, logical)| logical.file_name() == name).count() > 1
+                });
+                let from_additional = paths.iter().any(|path| {
+                    req.volume_files.iter().any(|extra| extra == *path)
+                        || req.volume_dirs.iter().chain(&req.volume_queue_dirs).any(|extra| path.starts_with(extra))
+                });
+                let ordinary_dirs = paths.iter().all(|path| path.parent().is_some_and(ordinary_volume_directory));
+                let same_volume = same_volume_paths(&paths.iter().map(|path| path.as_path()).collect::<Vec<_>>());
+                if exact && unique && locally_owned && unshared && ordinary_dirs && same_volume
+                    && !candidate_duplicates && !manually_mixed && !from_additional {
+                    let snapshots: Result<Vec<_>> = paths.iter().map(|path| {
+                        let meta = fs::metadata(path)?;
+                        let hash = sha256_file(path)?;
+                        let identity = volume_file_identity(path).ok_or_else(|| anyhow!("cannot identify volume"))?;
+                        Ok(((*path).clone(), meta.len(), meta.modified().ok(), hash, identity))
+                    }).collect();
+                    if let Ok(snapshots) = snapshots { group_sources_to_delete.push(snapshots); }
+                }
+            }
+        }
+        let group_deletable = !groups_by_source.contains_key(&src);
         if req.delete_source
             && !split_group
+            && group_deletable
             && report.skipped == skipped_before
             && report.outputs.len() > outputs_before
             && unchanged
@@ -1978,6 +2417,58 @@ fn extract_inner(req: &Request) -> Result<Report> {
     // Be conservative on partial completion: retain every source when any
     // extraction failed, regardless of which archive triggered the failure.
     if report.failures == 0 {
+        for group in group_sources_to_delete {
+            let unchanged = group.iter().all(|(path, len, modified, hash, identity)| {
+                fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_link(&meta)
+                    && meta.len() == *len && meta.modified().ok() == *modified)
+                    && sha256_file(path).is_ok_and(|current| &current == hash)
+                    && volume_file_identity(path) == Some(*identity)
+            });
+            if !unchanged { continue; }
+            let parent = group[0].0.parent().ok_or_else(|| anyhow!("volume has no parent"))?;
+            if !group.iter().all(|(path, _, _, _, _)| path.parent().is_some_and(ordinary_volume_directory))
+                || !same_volume_paths(&group.iter().map(|(path, _, _, _, _)| path.as_path()).collect::<Vec<_>>()) {
+                continue;
+            }
+            let stage = tempfile::Builder::new().prefix(".qe-s-").tempdir_in(parent)
+                .map_err(|error| output_io_error("创建分卷删除暂存目录", parent, error))?;
+            // Move into a private directory on the SAME filesystem. No member is
+            // removed while another is still visible at its original path.
+            let mut moved = Vec::new();
+            let mut failure = None;
+            let stage_identity = volume_file_identity(&group[0].0);
+            for (index, (original, _, _, _, _)) in group.iter().enumerate() {
+                let staged = stage.path().join(format!("{index}.part"));
+                let (_, len, modified, hash, identity) = &group[index];
+                if !ordinary_volume_directory(original.parent().unwrap_or(Path::new("")))
+                    || !fs::symlink_metadata(original).is_ok_and(|meta| meta.is_file() && !is_link(&meta)
+                        && meta.len() == *len && meta.modified().ok() == *modified)
+                    || !sha256_file(original).is_ok_and(|current| &current == hash)
+                    || volume_file_identity(original) != Some(*identity)
+                    || stage_identity.is_none_or(|(volume, _)| identity.0 != volume) {
+                    failure = Some(std::io::Error::other("volume changed before staging"));
+                    break;
+                }
+                match fs::rename(original, &staged) {
+                    Ok(()) => moved.push((staged, original.clone())),
+                    Err(error) => { failure = Some(error); break; }
+                }
+            }
+            if let Some(error) = failure {
+                for (staged, original) in moved.into_iter().rev() {
+                    if let Err(rollback) = move_same_volume(&staged, &original, false) {
+                        let recovery = stage.keep();
+                        return Err(anyhow::Error::new(rollback).context(format!(
+                            "回滚分卷失败，暂存目录 {} 已保留，请人工恢复", recovery.display()
+                        )));
+                    }
+                }
+                return Err(output_io_error("暂存待删除分卷", parent, error));
+            }
+            // TempDir only deletes files we successfully moved, after every move
+            // and every original identity check completed.
+            drop(stage);
+        }
         for source in sources_to_delete {
             fs::remove_file(&source).with_context(|| {
                 format!("delete successfully extracted source {}", source.display())
@@ -2062,6 +2553,13 @@ mod tests {
             create_result_folder: false,
             direct_output: false,
             temp_dir: None,
+            volume_enabled: true,
+            volume_cross_dirs: true,
+            volume_dirs: Vec::new(),
+            volume_files: Vec::new(),
+            volume_preferred: Vec::new(),
+            volume_queue_dirs: Vec::new(),
+            volume_delete_confirmed: false,
         }
     }
 
@@ -2166,6 +2664,42 @@ mod tests {
     }
 
     #[test]
+    fn nested_cross_directory_seven_zip_volumes_are_atomic() {
+        let temp = tempfile::tempdir().unwrap();
+        let payload = temp.path().join("payload.bin");
+        fs::write(&payload, vec![0x5a; 180_000]).unwrap();
+        let archive = temp.path().join("inner.7z");
+        codec::create(&archive, "7z", "store", None, false,
+            &[(payload, "result.bin".into())]).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        let midpoint = bytes.len() / 2;
+        let first = temp.path().join("inner.7z.001");
+        let second = temp.path().join("inner.7z.002");
+        fs::write(&first, &bytes[..midpoint]).unwrap();
+        fs::write(&second, &bytes[midpoint..]).unwrap();
+        let outer = temp.path().join("outer.zip");
+        codec::create(&outer, "zip", "store", None, false, &[
+            (first, "001/inner.7z.001".into()),
+            (second, "inner.7z.002".into()),
+        ]).unwrap();
+        let req = request(&outer, &temp.path().join("result"));
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert_eq!(report.archive_count, 2);
+        assert_eq!(report.volume_groups.len(), 1);
+        assert_eq!(fs::read(temp.path().join("result/outer/inner.7z/result.bin")).unwrap(), vec![0x5a; 180_000]);
+        let missing = temp.path().join("missing.zip");
+        codec::create(&missing, "zip", "store", None, false, &[
+            (temp.path().join("inner.7z.001"), "inner.7z.001".into()),
+            (temp.path().join("inner.7z.002"), "inner.7z.003".into()),
+        ]).unwrap();
+        let bad = extract(&Request { output: temp.path().join("missing-out"), ..request(&missing, &temp.path().join("missing-out")) }).unwrap();
+        assert_eq!(bad.error_code.as_deref(), Some("VOLUME_MISSING"), "{bad:?}");
+        assert!(bad.outputs.is_empty(), "{bad:?}");
+        assert!(!temp.path().join("missing-out/missing/inner.7z/result.bin").exists());
+    }
+
+    #[test]
     fn split_group_is_once_only_and_keeps_sources_on_missing_volume() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("input");
@@ -2195,6 +2729,133 @@ mod tests {
         assert!(failed.outputs.is_empty());
         assert!(parts[0].is_file());
         assert_eq!(fs::read(&parts[0]).unwrap(), original[..1024 * 1024]);
+    }
+
+    #[test]
+    fn confirmed_local_volumes_delete_together_but_default_keeps_parts() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        let payload = temp.path().join("payload.txt");
+        fs::write(&payload, vec![b'x'; 200_000]).unwrap();
+        let archive = temp.path().join("bundle.7z");
+        codec::create(&archive, "7z", "store", None, false, &[(payload, "note.txt".into())]).unwrap();
+        let archive_bytes = fs::read(&archive).unwrap();
+        let midpoint = archive_bytes.len() / 2;
+        let first = input.join("bundle.7z.001");
+        let second = input.join("bundle.7z.002");
+        fs::write(&first, &archive_bytes[..midpoint]).unwrap();
+        fs::write(&second, &archive_bytes[midpoint..]).unwrap();
+        let mut req = request(&input, &temp.path().join("keep"));
+        req.delete_source = true;
+        assert_eq!(extract(&req).unwrap().outcome, "completed");
+        assert!(first.is_file() && second.is_file());
+        req.volume_delete_confirmed = true;
+        req.output = temp.path().join("delete");
+        let done = extract(&req).unwrap();
+        assert_eq!(done.outcome, "completed", "{done:?}");
+        assert!(!first.exists() && !second.exists());
+    }
+
+    #[test]
+    fn confirmed_cross_directory_volumes_delete_as_one_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir_all(input.join("A")).unwrap();
+        fs::create_dir_all(input.join("B")).unwrap();
+        let payload = temp.path().join("payload.txt");
+        fs::write(&payload, vec![b'z'; 200_000]).unwrap();
+        let archive = temp.path().join("example.zip");
+        codec::create(&archive, "zip", "store", None, false, &[(payload, "note.txt".into())]).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        let midpoint = bytes.len() / 2;
+        let first = input.join("A/example.zip.001");
+        let second = input.join("B/example.zip.002");
+        fs::write(&first, &bytes[..midpoint]).unwrap();
+        fs::write(&second, &bytes[midpoint..]).unwrap();
+        let mut req = request(&input, &temp.path().join("keep"));
+        req.delete_source = true;
+        let keep = extract(&req).unwrap();
+        assert_eq!(keep.outcome, "completed", "{keep:?}");
+        assert!(first.is_file() && second.is_file());
+        req.volume_delete_confirmed = true;
+        req.output = temp.path().join("delete");
+        let done = extract(&req).unwrap();
+        assert_eq!(done.outcome, "completed", "{done:?}");
+        assert_eq!(fs::read(temp.path().join("delete/example/note.txt")).unwrap(), vec![b'z'; 200_000]);
+        assert!(!first.exists() && !second.exists(), "{done:?}");
+    }
+
+    #[test]
+    fn duplicate_same_number_volume_is_never_deleted_even_when_confirmed() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        for name in ["A", "B", "C"] { fs::create_dir_all(input.join(name)).unwrap(); }
+        let payload = temp.path().join("payload.txt");
+        fs::write(&payload, vec![b'z'; 200_000]).unwrap();
+        let archive = temp.path().join("example.zip");
+        codec::create(&archive, "zip", "store", None, false, &[(payload, "note.txt".into())]).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        let midpoint = bytes.len() / 2;
+        let first = input.join("A/example.zip.001");
+        let second = input.join("B/example.zip.002");
+        let duplicate = input.join("C/example.zip.002");
+        fs::write(&first, &bytes[..midpoint]).unwrap();
+        fs::write(&second, &bytes[midpoint..]).unwrap();
+        fs::write(&duplicate, &bytes[midpoint..]).unwrap();
+        let mut req = request(&input, &temp.path().join("output"));
+        req.delete_source = true;
+        req.volume_delete_confirmed = true;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "completed", "{report:?}");
+        assert_eq!(fs::read(temp.path().join("output/example/note.txt")).unwrap(), vec![b'z'; 200_000]);
+        assert!(first.exists() && second.exists() && duplicate.exists(), "{report:?}");
+        req.output = temp.path().join("preferred");
+        req.volume_preferred = vec![second.clone()];
+        let preferred = extract(&req).unwrap();
+        assert_eq!(preferred.outcome, "completed", "{preferred:?}");
+        assert!(first.exists() && second.exists() && duplicate.exists());
+    }
+
+    #[test]
+    fn missing_volume_does_not_block_unrelated_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("broken.7z.001"), b"7z\xbc\xaf'\x1c").unwrap();
+        let payload = temp.path().join("note.txt");
+        fs::write(&payload, b"independent").unwrap();
+        codec::create(&input.join("other.zip"), "zip", "store", None, false, &[(payload, "note.txt".into())]).unwrap();
+        let report = extract(&request(&input, &temp.path().join("result"))).unwrap();
+        assert_eq!(report.outcome, "partial", "{report:?}");
+        assert!(!report.volume_groups.is_empty());
+        assert_eq!(fs::read(temp.path().join("result/other/note.txt")).unwrap(), b"independent");
+        assert!(!temp.path().join("result/broken/note.txt").exists());
+    }
+
+    #[test]
+    fn tampered_split_manifest_does_not_publish_or_delete_parts() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+        let data = input.join("data.bin");
+        fs::write(&data, vec![7; 2_100_000]).unwrap();
+        let archive = input.join("bundle.zip");
+        codec::create(&archive, "zip", "store", None, false, &[(data, "data.bin".into())]).unwrap();
+        let parts = split::write_parts(&archive, 1024 * 1024).unwrap();
+        fs::remove_file(archive).unwrap();
+        let manifest = input.join("bundle.zip.qesplit.json");
+        let mut contents = fs::read(&manifest).unwrap();
+        contents[0] = b'!';
+        fs::write(&manifest, contents).unwrap();
+        let mut req = request(&input, &temp.path().join("output"));
+        req.delete_source = true;
+        let report = extract(&req).unwrap();
+        assert_eq!(report.outcome, "failed", "{report:?}");
+        assert_eq!(report.error_code.as_deref(), Some("SPLIT_MANIFEST_INVALID"), "{report:?}");
+        assert!(report.outputs.is_empty());
+        assert!(parts.iter().all(|part| part.is_file()));
+        assert!(manifest.is_file());
     }
 
     #[test]
