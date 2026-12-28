@@ -1,6 +1,6 @@
 [package]
 name = "quickextract-desktop"
-version = "0.7.6"
+version = "0.7.7"
 edition = "2021"
 
 [build-dependencies]
@@ -14,3 +14,4 @@ serde_json = "1"
 getrandom = "0.4"
 tempfile = "3"
 quickextract-core = { path = "../../../crates/core" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

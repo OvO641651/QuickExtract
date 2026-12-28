@@ -1,4 +1,4 @@
-# Manually install an extracted QuickExtract-0.7.6.zip; no elevation, DACL changes or process termination.
+# Manually install an extracted QuickExtract-0.7.7.zip; no elevation, DACL changes or process termination.
 # -ProjectRuntime explicitly upgrades an already managed project root and labels only verified release files.
 [CmdletBinding()]
 param(
@@ -8,7 +8,7 @@ param(
     [switch]$ProjectRuntime
 )
 $ErrorActionPreference = 'Stop'
-$version = '0.7.6'
+$version = '0.7.7'
 # Without an explicit target, install separately under the current ordinary user's profile.
 $perUserDefault = -not $PSBoundParameters.ContainsKey('InstallDirectory')
 if ($perUserDefault) {

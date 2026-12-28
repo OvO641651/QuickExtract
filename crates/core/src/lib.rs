@@ -2693,6 +2693,61 @@ mod tests {
     }
 
     #[test]
+    fn nested_zip_bytes_report_cumulative_decode_work_and_limit_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut inner_bytes = Vec::new();
+        let mut payload_sizes = Vec::new();
+        for index in 0..2 {
+            let payload = vec![b'A' + index as u8; 32 * 1024 + index * 17];
+            payload_sizes.push(payload.len() as u64);
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            zip.start_file(
+                format!("payload-{index}.bin"),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            ).unwrap();
+            zip.write_all(&payload).unwrap();
+            zip.finish().unwrap();
+            inner_bytes.push(cursor.into_inner());
+        }
+        let outer = temp.path().join("outer.zip");
+        let top = b"top-level";
+        let mut zip = zip::ZipWriter::new(File::create(&outer).unwrap());
+        for (index, bytes) in inner_bytes.iter().enumerate() {
+            zip.start_file(
+                format!("nested/inner-{index}.zip"),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            ).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.start_file(
+            "top-level.bin",
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        ).unwrap();
+        zip.write_all(top).unwrap();
+        zip.finish().unwrap();
+
+        let outer_decoded = inner_bytes.iter().map(|bytes| bytes.len() as u64).sum::<u64>() + top.len() as u64;
+        let inner_decoded = payload_sizes.iter().sum::<u64>();
+        let expected_work = outer_decoded + inner_decoded;
+        let mut req = request(&outer, &temp.path().join("result"));
+        req.limits.max_bytes = expected_work;
+        let done = extract(&req).unwrap();
+        assert_eq!(done.outcome, "completed", "{done:?}");
+        assert_eq!(done.bytes, expected_work, "bytes is cumulative decoded work");
+        assert_eq!(done.archive_count, 3);
+        assert_eq!(fs::read(temp.path().join("result/outer/nested/inner-0.zip/payload-0.bin")).unwrap().len(), payload_sizes[0] as usize);
+        assert_eq!(fs::read(temp.path().join("result/outer/nested/inner-1.zip/payload-1.bin")).unwrap().len(), payload_sizes[1] as usize);
+        assert_eq!(fs::read(temp.path().join("result/outer/top-level.bin")).unwrap(), top);
+
+        req.output = temp.path().join("limited");
+        req.limits.max_bytes = expected_work - 1;
+        let limited = extract(&req).unwrap();
+        assert_eq!(limited.outcome, "partial", "{limited:?}");
+        assert_eq!(limited.error_code.as_deref(), Some("RESOURCE_LIMIT"), "{limited:?}");
+    }
+
+    #[test]
     fn valid_outer_zip_wins_over_embedded_seven_zip_signature() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("payload.txt");

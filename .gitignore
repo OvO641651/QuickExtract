@@ -14,6 +14,9 @@
 /docs/*
 !/docs/MAINTAINER-DEPLOYMENT.md
 !/docs/MULTILAYER-COMPRESSION.md
+!/docs/bug-investigation/
+!/docs/bug-investigation/*.md
+!/docs/bug-investigation/*.py
 !/docs/123/
 !/docs/image/
 /docs/image/1.jpg

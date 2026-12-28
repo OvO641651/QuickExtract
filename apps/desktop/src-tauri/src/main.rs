@@ -5,6 +5,7 @@ mod move_paths;
 mod cache_policy;
 mod cache_store;
 mod desktop_instance;
+mod worker_job;
 
 use quickextract_core::{move_batch, organize::{self, Options, Plan}};
 use serde_json::{json, Value};
@@ -26,6 +27,7 @@ use tauri::{menu::{Menu, MenuItem}, tray::{MouseButton, MouseButtonState, TrayIc
 struct Task {
     snapshot: Arc<Mutex<Value>>,
     process: Arc<Mutex<Child>>,
+    job: Arc<worker_job::WorkerJob>,
 }
 
 type Tasks = Mutex<HashMap<String, Task>>;
@@ -561,6 +563,16 @@ fn start_task(
             return Err(error.to_string());
         }
     };
+    let job = match worker_job::WorkerJob::for_process(&process) {
+        Ok(job) => Arc::new(job),
+        Err(error) => {
+            let _ = process.kill();
+            let _ = process.wait();
+            if let Some(lease) = lease.take() { let _ = lease.finish(); }
+            if let Some(scratch) = &scratch { let _ = fs::remove_dir_all(scratch); }
+            return Err(format!("无法绑定解压工作进程 Job：{error}"));
+        }
+    };
     let write = process.stdin.take().ok_or_else(|| "解压工作进程无法接收请求".to_string())
         .and_then(|mut stdin| stdin.write_all(format!("{request}\n").as_bytes()).map_err(|e| e.to_string()));
     if let Err(error) = write {
@@ -585,6 +597,7 @@ fn start_task(
     let task = Task {
         snapshot: Arc::new(Mutex::new(snapshot.clone())),
         process: Arc::new(Mutex::new(process)),
+        job,
     };
     tasks.insert(id.clone(), task.clone());
     let timeout = Duration::from_secs(
@@ -617,6 +630,7 @@ fn start_task(
                 Ok(None) => {},
                 Err(error) => {
                     process_error = Some(format!("无法监测工作进程：{error}"));
+                    let _ = task.job.terminate();
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -624,6 +638,7 @@ fn start_task(
             }
             if start.elapsed() > timeout {
                 timed_out = true;
+                let _ = task.job.terminate();
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
@@ -640,6 +655,7 @@ fn start_task(
                         .is_some_and(|free| free < output_reserve);
                     if cache_low || output_low {
                         disk_exhausted = Some(if cache_low { "CACHE_DISK_FULL" } else { "OUTPUT_DISK_FULL" });
+                        let _ = task.job.terminate();
                         let _ = child.kill();
                         let _ = child.wait();
                         break;
@@ -699,6 +715,12 @@ fn start_task(
         }
         snapshot["cache_path"] = json!(cache_path);
         snapshot["cleanup"] = cleanup;
+        if snapshot["status"] == "cancelled"
+            && (snapshot["cleanup"]["pending_bytes"].as_u64().unwrap_or(0) > 0
+                || snapshot["cleanup"]["errors"].as_array().is_some_and(|errors| !errors.is_empty())) {
+            snapshot["status"] = json!("cancelled_cleanup_pending");
+            snapshot["message"] = json!("任务已取消，部分临时文件待清理");
+        }
         let completed = snapshot["status"] == "succeeded" && snapshot["report"]["outcome"] == "completed";
         let output = snapshot["report"]["result_root"].as_str().map(PathBuf::from);
         drop(snapshot);
@@ -735,11 +757,16 @@ fn cancel_task(task_id: String, tasks: State<'_, Tasks>) -> Result<(), String> {
         .ok_or("任务不存在")?;
     let mut snapshot = task.snapshot.lock().unwrap();
     if snapshot["status"] == "running" {
-        task.process
-            .lock()
-            .unwrap()
-            .kill()
-            .map_err(|e| e.to_string())?;
+        let job_error = task.job.terminate().err();
+        let mut process = task.process.lock().unwrap();
+        let kill_error = process.kill().err();
+        let _ = process.wait();
+        if let Some(error) = job_error {
+            return Err(format!("无法终止解压工作进程树：{error}"));
+        }
+        if let Some(error) = kill_error {
+            return Err(format!("无法停止解压工作进程：{error}"));
+        }
         snapshot["status"] = json!("cancelling");
         snapshot["message"] = json!("正在清理临时文件");
     }
