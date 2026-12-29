@@ -93,6 +93,20 @@ fn refresh_tray(app: &tauri::AppHandle) {
     };
 }
 
+fn log_tray_setup_error(app: &tauri::AppHandle, error: &tauri::Error) {
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let directory = app.path().app_local_data_dir()?;
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("desktop-diagnostics.log");
+        let mut log = fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(log, "tray setup failed: {error}")?;
+        Ok(())
+    })();
+    if let Err(log_error) = result {
+        eprintln!("tray setup failed: {error}; diagnostic log unavailable: {log_error}");
+    }
+}
+
 fn restore_main(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -1261,9 +1275,12 @@ fn main() {
                 .build(app)?;
             Ok(TrayItems { status, output })
             })();
-            if let Ok(items) = tray_setup {
-                *app.state::<DesktopState>().tray.lock().unwrap() = Some(items);
-                app.state::<DesktopState>().tray_available.store(true, Ordering::Release);
+            match tray_setup {
+                Ok(items) => {
+                    *app.state::<DesktopState>().tray.lock().unwrap() = Some(items);
+                    app.state::<DesktopState>().tray_available.store(true, Ordering::Release);
+                }
+                Err(error) => log_tray_setup_error(app.handle(), &error),
             }
             instance.listen(app.handle().clone());
             let monitor = app.handle().clone();
