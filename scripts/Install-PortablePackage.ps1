@@ -1,4 +1,4 @@
-# Manually install an extracted QuickExtract-0.7.7.zip; no elevation, DACL changes or process termination.
+﻿# Manually install an extracted QuickExtract-0.7.7.zip; no elevation, DACL changes or process termination.
 # -ProjectRuntime explicitly upgrades an already managed project root and labels only verified release files.
 [CmdletBinding()]
 param(
@@ -140,7 +140,7 @@ if ([QuickExtractInstallIntegrity]::ProcessRid() -lt 8192) {
     throw 'This PowerShell process has low integrity. Start a normal PowerShell session outside the low-integrity installation; do not change Windows permissions.'
 }
 $oldPattern = '^(?:QuickExtract\.exe|quickextract-worker\.exe|LICENSE-NOTICE\.md|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt)|Web/(?:Start-Web\.exe|quickextract-api\.exe|quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt)|web/(?:index\.html|assets/[A-Za-z0-9_.-]+\.(?:js|css))))$'
-$newPattern = '^(?:QuickExtract\.exe|QuickExtract-Web\.exe|LICENSE-NOTICE\.md|使用说明\.txt|runtime/(?:desktop/(?:quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt))|web/(?:quickextract-api\.exe|quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt)|web/(?:index\.html|assets/[A-Za-z0-9_.-]+\.(?:js|css)))))$'
+$newPattern = '^(?:QuickExtract\.exe|QuickExtract-Web\.exe|LICENSE-NOTICE\.md|QuickExtract-Readme\.txt|使用说明\.txt|runtime/(?:desktop/(?:quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt))|web/(?:quickextract-api\.exe|quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt)|web/(?:index\.html|assets/[A-Za-z0-9_.-]+\.(?:js|css)))))$'
 function Assert-OrdinaryDirectory([string]$path) {
     if (Test-Path -LiteralPath $path) {
         $node = Get-Item -LiteralPath $path -Force
@@ -155,7 +155,7 @@ function Read-Manifest([string]$directory) {
     if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cnotmatch '^(?:0\.6\.[123]|0\.7\.[01234567])$') { throw "Unsupported QuickExtract manifest: $file" }
     $pattern = if ($manifest.version -cne '0.6.1') { $newPattern } else { $oldPattern }
     $required = if ($manifest.version -cne '0.6.1') {
-        @('QuickExtract.exe','QuickExtract-Web.exe','LICENSE-NOTICE.md','使用说明.txt','runtime/desktop/quickextract-worker.exe','runtime/desktop/7zip/7z.exe','runtime/desktop/7zip/7z.dll','runtime/desktop/7zip/License.txt','runtime/desktop/7zip/readme.txt','runtime/web/quickextract-api.exe','runtime/web/quickextract-worker.exe','runtime/web/7zip/7z.exe','runtime/web/7zip/7z.dll','runtime/web/7zip/License.txt','runtime/web/7zip/readme.txt','runtime/web/web/index.html')
+        @('QuickExtract.exe','QuickExtract-Web.exe','LICENSE-NOTICE.md','runtime/desktop/quickextract-worker.exe','runtime/desktop/7zip/7z.exe','runtime/desktop/7zip/7z.dll','runtime/desktop/7zip/License.txt','runtime/desktop/7zip/readme.txt','runtime/web/quickextract-api.exe','runtime/web/quickextract-worker.exe','runtime/web/7zip/7z.exe','runtime/web/7zip/7z.dll','runtime/web/7zip/License.txt','runtime/web/7zip/readme.txt','runtime/web/web/index.html')
     } else {
         @('QuickExtract.exe','quickextract-worker.exe','LICENSE-NOTICE.md','7zip/7z.exe','7zip/7z.dll','7zip/License.txt','7zip/readme.txt','Web/Start-Web.exe','Web/quickextract-api.exe','Web/quickextract-worker.exe','Web/7zip/7z.exe','Web/7zip/7z.dll','Web/7zip/License.txt','Web/7zip/readme.txt','Web/web/index.html')
     }
@@ -178,6 +178,10 @@ function Read-Manifest([string]$directory) {
         if ((Get-FileHash -LiteralPath $entryFile -Algorithm SHA256).Hash -ine ([string]$item.sha256)) { throw "Hash mismatch: $entryFile" }
     }
     foreach ($p in $required) { if (-not $seen.ContainsKey($p)) { throw "Missing required entry: $p" } }
+    $readmeNames = @('QuickExtract-Readme.txt', '使用说明.txt')
+    $presentReadmeNames = @($readmeNames | Where-Object { $seen.ContainsKey($_) })
+    if ($presentReadmeNames.Count -ne 1) { throw 'Manifest must contain exactly one supported README entry.' }
+    if ($manifest.version -ceq '0.7.7' -and $presentReadmeNames[0] -cne 'QuickExtract-Readme.txt') { throw 'QuickExtract 0.7.7 packages must use QuickExtract-Readme.txt.' }
     return $manifest
 }
 $source = [IO.Path]::GetFullPath($PackageDirectory).TrimEnd('\')

@@ -53,7 +53,7 @@ try {
         Copy-Item -LiteralPath $entry.Value -Destination $target -ErrorAction Stop
         $entries += [ordered]@{ path = $relative; sha256 = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() }
     }
-    $readme = Join-Path $stage '使用说明.txt'
+    $readme = Join-Path $stage 'QuickExtract-Readme.txt'
     $readmeLines = @(
         "QuickExtract 0.7.7 便携版",
         "",
@@ -66,7 +66,7 @@ try {
     )
     $readmeContent = $readmeLines -join [Environment]::NewLine
     Set-Content -LiteralPath $readme -Value $readmeContent -Encoding UTF8
-    $entries += [ordered]@{ path = '使用说明.txt'; sha256 = (Get-FileHash -LiteralPath $readme -Algorithm SHA256).Hash.ToLowerInvariant() }
+    $entries += [ordered]@{ path = 'QuickExtract-Readme.txt'; sha256 = (Get-FileHash -LiteralPath $readme -Algorithm SHA256).Hash.ToLowerInvariant() }
     $manifest = [ordered]@{ product = 'QuickExtract'; version = $version; files = $entries }
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $stage 'portable-manifest.json') -Encoding UTF8
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $package -CompressionLevel Optimal -ErrorAction Stop

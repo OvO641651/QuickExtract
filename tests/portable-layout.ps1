@@ -35,7 +35,7 @@ try {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cne '0.7.7') { throw 'Expected QuickExtract 0.7.7 manifest' }
     $required = @(
-        'QuickExtract.exe', 'QuickExtract-Web.exe', 'LICENSE-NOTICE.md', '使用说明.txt',
+        'QuickExtract.exe', 'QuickExtract-Web.exe', 'LICENSE-NOTICE.md', 'QuickExtract-Readme.txt',
         'runtime/desktop/quickextract-worker.exe',
         'runtime/desktop/7zip/7z.exe', 'runtime/desktop/7zip/7z.dll',
         'runtime/desktop/7zip/License.txt', 'runtime/desktop/7zip/readme.txt',
@@ -47,7 +47,7 @@ try {
     $seen = @{}
     foreach ($entry in @($manifest.files)) {
         $relative = [string]$entry.path
-        if ($relative -cnotmatch '^(?:QuickExtract(?:-Web)?\.exe|LICENSE-NOTICE\.md|使用说明\.txt|runtime/(?:desktop/(?:quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt))|web/(?:quickextract-(?:api|worker)\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt)|web/(?:index\.html|assets/[A-Za-z0-9_.-]+\.(?:js|css)))))$') { throw "Unsafe or unexpected package entry: $relative" }
+        if ($relative -cnotmatch '^(?:QuickExtract(?:-Web)?\.exe|LICENSE-NOTICE\.md|QuickExtract-Readme\.txt|runtime/(?:desktop/(?:quickextract-worker\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt))|web/(?:quickextract-(?:api|worker)\.exe|7zip/(?:7z\.exe|7z\.dll|License\.txt|readme\.txt)|web/(?:index\.html|assets/[A-Za-z0-9_.-]+\.(?:js|css)))))$') { throw "Unsafe or unexpected package entry: $relative" }
         $key = $relative.ToLowerInvariant()
         if ($seen.ContainsKey($key)) { throw "Duplicate manifest entry: $relative" }
         $seen[$key] = $true
