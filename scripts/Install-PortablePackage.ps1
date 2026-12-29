@@ -151,7 +151,7 @@ function Read-Manifest([string]$directory) {
     $file = Join-Path $directory 'portable-manifest.json'
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing portable-manifest.json: $directory" }
     if ((Get-Item -LiteralPath $file -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked manifest: $file" }
-    $manifest = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+    $manifest = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($manifest.product -cne 'QuickExtract' -or $manifest.version -cnotmatch '^(?:0\.6\.[123]|0\.7\.[01234567])$') { throw "Unsupported QuickExtract manifest: $file" }
     $pattern = if ($manifest.version -cne '0.6.1') { $newPattern } else { $oldPattern }
     $required = if ($manifest.version -cne '0.6.1') {
